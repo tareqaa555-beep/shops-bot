@@ -1,8 +1,13 @@
+import html as htmllib
 import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin, urlparse
 
+import httpx
+
+import ai
 import config as cfg
 import db
 import tg
@@ -27,6 +32,19 @@ async def save_product_photo(pid, file_id):
         return True
     except Exception:
         log.exception("save_product_photo failed")
+        return False
+
+
+async def save_product_photo_bytes(pid, data, mime="image/jpeg"):
+    if not data or len(data) > 5 * 1024 * 1024:
+        return False
+    try:
+        db.ex("""INSERT INTO product_photos(product_id,mime,data,updated_at) VALUES(%s,%s,%s,now())
+                 ON CONFLICT (product_id) DO UPDATE SET mime=EXCLUDED.mime, data=EXCLUDED.data, updated_at=now()""",
+             (pid, mime or "image/jpeg", data))
+        return True
+    except Exception:
+        log.exception("save_product_photo_bytes failed")
         return False
 
 
@@ -224,6 +242,242 @@ def reject_payment(payment_id, decided_by=None):
         return None
     db.ex("UPDATE payments SET status='rejected', decided_at=now(), decided_by=%s WHERE id=%s", (decided_by, payment_id))
     return db.get_shop(pay["shop_id"])
+
+
+# ---------------- AI assistant helpers: import from link, image fetch, reports ----------------
+
+UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/120.0.0.0 Mobile Safari/537.36")
+
+
+async def fetch_url(url, timeout=20):
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as c:
+            r = await c.get(url, headers={"User-Agent": UA, "Accept-Language": "ar,en;q=0.8",
+                                          "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"})
+        if r.status_code != 200:
+            return None, None
+        ct = (r.headers.get("content-type") or "").lower()
+        if "text" not in ct and "json" not in ct and ct:
+            return None, None
+        return r.text[:600000], str(r.url)
+    except Exception as e:
+        log.info("fetch_url failed %s: %s", url, str(e)[:120])
+        return None, None
+
+
+async def fetch_image(url, timeout=20):
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as c:
+            r = await c.get(url, headers={"User-Agent": UA})
+        if r.status_code != 200:
+            return None, None
+        ct = (r.headers.get("content-type") or "").lower()
+        if not ct.startswith("image/") or len(r.content) > 5 * 1024 * 1024 or len(r.content) < 200:
+            return None, None
+        return r.content, ct.split(";")[0]
+    except Exception:
+        return None, None
+
+
+def _abs_url(base, u):
+    if not u or not isinstance(u, str):
+        return ""
+    u = u.strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if u.startswith("data:"):
+        return ""
+    try:
+        out = urljoin(base, u)
+        return out if urlparse(out).scheme in ("http", "https") else ""
+    except Exception:
+        return ""
+
+
+def _ld_price(offers):
+    if isinstance(offers, list):
+        offers = offers[0] if offers else {}
+    if not isinstance(offers, dict):
+        return 0
+    for k in ("price", "lowPrice", "highPrice"):
+        v = offers.get(k)
+        if v not in (None, ""):
+            try:
+                return float(str(v).replace(",", "").strip())
+            except Exception:
+                pass
+    return 0
+
+
+def _ld_images(img):
+    out = []
+    if isinstance(img, str):
+        out.append(img)
+    elif isinstance(img, list):
+        for x in img:
+            if isinstance(x, str):
+                out.append(x)
+            elif isinstance(x, dict) and x.get("url"):
+                out.append(x["url"])
+    elif isinstance(img, dict) and img.get("url"):
+        out.append(img["url"])
+    return out
+
+
+def _walk_ld(node, found):
+    if isinstance(node, list):
+        for x in node:
+            _walk_ld(x, found)
+        return
+    if not isinstance(node, dict):
+        return
+    t = node.get("@type")
+    types = t if isinstance(t, list) else [t]
+    if any(str(x) == "Product" for x in types):
+        name = node.get("name")
+        if name:
+            imgs = []
+            for x in _ld_images(node.get("image")):
+                imgs.append(x)
+            found.append({"name": str(name).strip()[:80], "price": _ld_price(node.get("offers")),
+                          "description": str(node.get("description") or "").strip()[:400],
+                          "images": imgs, "base": ""})
+    for k in ("itemListElement", "item", "hasVariant", "mainEntity", "products"):
+        if k in node:
+            _walk_ld(node[k], found)
+
+
+def _meta(html_text, patterns):
+    for pat in patterns:
+        m = re.search(pat, html_text, re.I | re.S)
+        if m and m.group(1).strip():
+            return htmllib.unescape(m.group(1).strip())
+    return ""
+
+
+def extract_products(html_text, base_url):
+    """Heuristic extraction from HTML. Returns {items, title, price, desc, images}."""
+    ld = []
+    for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html_text, re.I | re.S):
+        try:
+            data = json.loads(m.group(1).strip())
+            _walk_ld(data, ld)
+        except Exception:
+            continue
+    imgs = []
+    for m in re.finditer(r'<img[^>]+(?:data-src|data-lazy-src|src)=["\']([^"\']+)["\']', html_text, re.I):
+        u = _abs_url(base_url, m.group(1))
+        if u and u not in imgs and not re.search(r'(logo|icon|sprite|avatar|payment|flag)', u, re.I):
+            imgs.append(u)
+    og_img = _meta(html_text, [r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                               r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']'])
+    if og_img:
+        og_img = _abs_url(base_url, og_img)
+        if og_img and og_img not in imgs:
+            imgs.insert(0, og_img)
+    items = []
+    for it in ld[:12]:
+        pics = [_abs_url(base_url, x) for x in it.get("images") or []]
+        pics = [x for x in pics if x]
+        items.append({"name": it["name"], "price": float(it.get("price") or 0),
+                      "description": it.get("description") or "",
+                      "image": pics[0] if pics else (og_img or (imgs[0] if imgs else ""))})
+    title = (_meta(html_text, [r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                               r'<meta[^>]+name=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']'])
+             or _meta(html_text, [r'<title[^>]*>(.*?)</title>']))
+    desc = _meta(html_text, [r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+                             r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']'])
+    price_s = _meta(html_text, [r'<meta[^>]+property=["\']product:price:amount["\'][^>]+content=["\']([^"\']+)["\']',
+                                r'<meta[^>]+property=["\']og:price:amount["\'][^>]+content=["\']([^"\']+)["\']',
+                                r'<meta[^>]+itemprop=["\']price["\'][^>]+content=["\']([^"\']+)["\']',
+                                r'itemprop=["\']price["\'][^>]*content=["\']([^"\']+)["\']'])
+    try:
+        price = float(re.sub(r'[^0-9.]', '', price_s)) if price_s else 0
+    except Exception:
+        price = 0
+    return {"items": items, "title": title, "price": price, "desc": desc, "images": imgs}
+
+
+def visible_text(html_text):
+    t = re.sub(r'<(script|style|noscript|svg)[^>]*>.*?</\1>', ' ', html_text, flags=re.I | re.S)
+    t = re.sub(r'<[^>]+>', ' ', t)
+    t = htmllib.unescape(t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+
+async def import_from_url(url):
+    """Fetch a product/store page and return (items, error). Items: [{name, price, description, image}]."""
+    html_text, final_url = await fetch_url(url)
+    if not html_text:
+        return None, "ما قدرت أفتح الرابط. تأكد أنه رابط عام صحيح (مو واتساب ولا فيسبوك)."
+    base = final_url or url
+    ex = extract_products(html_text, base)
+    items = list(ex["items"])
+    if not items and ex["title"] and (ex["price"] > 0 or len(ex["desc"]) > 30):
+        items = [{"name": ex["title"][:80], "price": ex["price"], "description": ex["desc"][:400],
+                  "image": ex["images"][0] if ex["images"] else ""}]
+    if not items:
+        if not ai.available():
+            return None, "ما لقيت بيانات منتج واضحة في الرابط."
+        parsed = await ai.parse_products_from_text(visible_text(html_text)[:9000], base)
+        if not parsed:
+            return None, "ما قدرت أطلع منتجات من الرابط."
+        for i, it in enumerate(parsed):
+            img = ""
+            if len(parsed) == 1 and ex["images"]:
+                img = ex["images"][0]
+            elif i < len(ex["images"]):
+                img = ex["images"][i]
+            it["image"] = img
+            items.append(it)
+    if not items:
+        return None, "ما لقيت منتجات في الرابط."
+    clean = []
+    for it in items[:12]:
+        clean.append({"name": str(it.get("name") or "").strip()[:80],
+                      "price": round(float(it.get("price") or 0), 2),
+                      "description": str(it.get("description") or "").strip()[:400],
+                      "image": it.get("image") or ""})
+    return [x for x in clean if x["name"]], None
+
+
+def shop_report_stats(shop, days=30):
+    since = now_utc() - timedelta(days=days)
+    orders = db.q("SELECT * FROM orders WHERE shop_id=%s AND created_at >= %s ORDER BY id DESC", (shop["id"], since))
+    valid = [o for o in orders if o["status"] != "cancelled"]
+    revenue = sum(float(o["total"] or 0) for o in valid)
+    new_orders = sum(1 for o in orders if o["status"] == "new")
+    by_prod = {}
+    for o in valid:
+        for it in (o.get("items") or []):
+            try:
+                pid = int(it.get("id") or 0)
+            except Exception:
+                pid = 0
+            if pid <= 0:
+                continue
+            name = it.get("name") or str(pid)
+            cur = by_prod.setdefault(name, {"qty": 0, "rev": 0.0})
+            cur["qty"] += int(it.get("qty") or 0)
+            cur["rev"] += float(it.get("line_total") or 0)
+    top = sorted(by_prod.items(), key=lambda kv: (kv[1]["qty"], kv[1]["rev"]), reverse=True)
+    prods = db.q("SELECT id, name FROM products WHERE shop_id=%s AND active ORDER BY id", (shop["id"],))
+    sold_names = set(by_prod.keys())
+    stagnant = [p["name"] for p in prods if p["name"] not in sold_names]
+    return {
+        "days": days,
+        "orders": len(orders),
+        "valid_orders": len(valid),
+        "revenue": round(revenue, 2),
+        "avg_order": round(revenue / len(valid), 2) if valid else 0,
+        "new_orders": new_orders,
+        "top": [{"name": k, "qty": v["qty"], "rev": round(v["rev"], 2)} for k, v in top[:5]],
+        "products": len(prods),
+        "stagnant": stagnant[:10],
+        "stagnant_count": len(stagnant),
+    }
 
 
 def award_referral(new_shop_id, referrer_shop_id):
