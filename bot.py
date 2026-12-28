@@ -1417,7 +1417,8 @@ async def tg_confirm_screen(tg_id, shop, data):
     if coupon:
         cop, disc, cerr = logic.coupon_check(shop, coupon, subtotal)
         if cerr:
-            disc = 0.0            data["coupon"] = ""
+            disc = 0.0
+            data["coupon"] = ""
             coupon = ""
         else:
             coupon = cop["code"]
@@ -2833,7 +2834,8 @@ async def handle_callback(cb):
             return
         if data == "cup:new":
             await ack()
-            db.set_state(tg_id, "coupon_code", {"shop_id": shop["id"]})            await tg.send_message(tg_id, "🎟 اكتب كود الكوبون (أحرف وأرقام إنجليزية، مثل SALE10) أو أرسل «تلقائي» ليولده لك:")
+            db.set_state(tg_id, "coupon_code", {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, "🎟 اكتب كود الكوبون (أحرف وأرقام إنجليزية، مثل SALE10) أو أرسل «تلقائي» ليولده لك:")
             return
         if data.startswith("cup:toggle:"):
             await ack()
