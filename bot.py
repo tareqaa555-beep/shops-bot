@@ -171,6 +171,8 @@ async def reg_cat(tg_id, key):
     if key not in cfg.CATEGORIES:
         return
     st = db.get_state(tg_id)
+    if not st or st["state"] != "reg_cat" or not (st["data"] or {}).get("name"):
+        return
     data = (st["data"] if st else {}) or {}
     data["category"] = key
     db.set_state(tg_id, "reg_phone", data)
@@ -180,6 +182,8 @@ async def reg_cat(tg_id, key):
 
 async def reg_phone(tg_id, msg):
     st = db.get_state(tg_id)
+    if not st or st["state"] != "reg_phone" or not (st["data"] or {}).get("name"):
+        return
     data = (st["data"] if st else {}) or {}
     phone = ""
     if msg.get("contact"):
@@ -200,6 +204,8 @@ async def reg_phone(tg_id, msg):
 
 async def reg_city(tg_id, idx):
     st = db.get_state(tg_id)
+    if not st or st["state"] != "reg_city" or not (st["data"] or {}).get("name"):
+        return
     data = (st["data"] if st else {}) or {}
     try:
         city = cfg.CITIES[int(idx)]
@@ -214,14 +220,19 @@ async def reg_city(tg_id, idx):
 
 
 async def create_shop_from_state(tg_id, data, msg_from=None):
+    existing = db.get_shop_by_owner(tg_id)
+    if existing:
+        db.clear_state(tg_id)
+        await send_dashboard(tg_id, existing)
+        return
     name = (data.get("name") or "متجري").strip()
     settings = {k: db.setting(k, v) for k, v in cfg.DEFAULT_SETTINGS.items()}
     trial_days = int(settings.get("trial_days") or 14)
     max_products = int(settings.get("trial_max_products") or 30)
     code = db.new_shop_code()
     trial_ends = now_utc() + timedelta(days=trial_days)
-    owner_name = ""
-    if msg_from:
+    owner_name = data.get("owner_name") or ""
+    if not owner_name and msg_from:
         owner_name = (msg_from.get("first_name") or "") + (" " + msg_from.get("last_name") if msg_from.get("last_name") else "")
     shop = db.ex("""INSERT INTO shops(code,name,category,city,phone,owner_tg,owner_name,plan,status,trial_ends_at,max_products)
                     VALUES(%s,%s,%s,%s,%s,%s,%s,'trial','trial',%s,%s) RETURNING *""",
@@ -761,6 +772,7 @@ async def handle_message(msg):
             await tg.send_message(tg_id, "اكتب اسم متجرك:")
             return
         data["name"] = text[:80]
+        data["owner_name"] = ((msg.get("from") or {}).get("first_name") or "")
         db.set_state(tg_id, "reg_cat", data)
         await tg.send_message(tg_id, "🏷 اختر نوع نشاط متجرك:", category_kb())
         return

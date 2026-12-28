@@ -32,7 +32,9 @@
     const s = state.shop;
     document.title = s.name + ' — المتجر';
     $('shopName').textContent = s.name;
-    $('shopMeta').textContent = [s.category, s.city].filter(Boolean).join(' · ') + (s.products.length ? ' · ' + s.products.length + ' منتج' : '');
+    $('shopLogo').textContent = (s.name || 'م').trim().charAt(0);
+    $('shopMeta').textContent = [s.category, s.city].filter(Boolean).join(' · ');
+    $('productsCount').textContent = s.products.length ? s.products.length + ' منتج' : '';
     if (s.phone) { $('callLink').href = 'tel:' + s.phone; $('callLink').classList.remove('hidden'); }
     if (!s.open) {
       $('main').classList.add('hidden');
@@ -129,6 +131,7 @@
     $('cartItems').querySelectorAll('[data-cinc]').forEach(b => b.onclick = () => { changeQty(+b.dataset.cinc, 1); renderCartSheet(); });
     $('cartItems').querySelectorAll('[data-cdec]').forEach(b => b.onclick = () => { changeQty(+b.dataset.cdec, -1); renderCartSheet(); });
     $('checkTotal').textContent = fmt(total);
+    if ($('cartSheetTotal')) $('cartSheetTotal').textContent = fmt(total);
   }
 
   $('openCart').onclick = () => { renderCartSheet(); openSheet('cartSheet'); };
