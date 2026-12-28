@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import io
 import logging
@@ -20,6 +21,18 @@ router = APIRouter()
 
 def admin_token():
     return hashlib.sha256((cfg.SECRET_KEY + ":admin").encode()).hexdigest()
+
+
+def _settings():
+    return {k: db.setting(k, v) for k, v in cfg.DEFAULT_SETTINGS.items()}
+
+
+def _plan_maxp(plans, plan_key):
+    p = (plans or {}).get(plan_key) or {}
+    try:
+        return int(p.get("max_products") or 0)
+    except Exception:
+        return 0
 
 
 def check_admin(request: Request, token=None):
@@ -263,7 +276,7 @@ async def admin_overview(request: Request):
             "id": s["id"], "code": s["code"], "name": s["name"],
             "category": cfg.CATEGORIES.get(s["category"], s["category"]),
             "city": s["city"], "phone": s["phone"], "owner_tg": s["owner_tg"], "owner_name": s["owner_name"],
-            "status": s["status"], "plan": s["plan"],
+            "status": s["status"], "plan": s["plan"], "max_products": int(s.get("max_products") or 0),
             "trial_ends_at": s["trial_ends_at"].isoformat() if s["trial_ends_at"] else None,
             "plan_expires_at": s["plan_expires_at"].isoformat() if s["plan_expires_at"] else None,
             "products": pc, "orders": oc, "orders_new": on,
@@ -286,6 +299,10 @@ async def admin_overview(request: Request):
         "created_at": p["created_at"].isoformat() if p["created_at"] else None,
     } for p in pays]
     totals["pending_payments"] = sum(1 for p in payments if p["status"] == "pending")
+    try:
+        totals["customers"] = int(db.q1("SELECT COUNT(DISTINCT customer_tg) AS c FROM orders WHERE customer_tg IS NOT NULL")["c"] or 0)
+    except Exception:
+        totals["customers"] = 0
     rr = db.q1("SELECT COUNT(*) AS c, COALESCE(SUM(bonus),0) AS s FROM referrals")
     totals["referrals"] = rr["c"]
     totals["points_awarded"] = int(rr["s"] or 0)
@@ -352,14 +369,25 @@ async def admin_shop(request: Request):
     elif action == "extend30":
         now = datetime.now(timezone.utc)
         base = max(now, shop["plan_expires_at"] or now)
-        db.ex("UPDATE shops SET plan = CASE WHEN plan='trial' THEN 'basic' ELSE plan END, status='active', plan_expires_at=%s, max_products=100 WHERE id=%s",
-              (base + timedelta(days=30), sid))
+        plans = _settings().get("plans") or {}
+        plan = "basic" if shop["plan"] == "trial" else shop["plan"]
+        db.ex("UPDATE shops SET plan=%s, status='active', plan_expires_at=%s, max_products=%s WHERE id=%s",
+              (plan, base + timedelta(days=30), _plan_maxp(plans, plan), sid))
     elif action == "activate":
         now = datetime.now(timezone.utc)
+        plans = _settings().get("plans") or {}
         plan = "basic" if shop["plan"] == "trial" else shop["plan"]
+        if plan not in plans:
+            plan = next(iter(plans.keys()), "basic")
         exp = shop["plan_expires_at"] if (shop["plan_expires_at"] and shop["plan_expires_at"] > now) else now + timedelta(days=30)
-        db.ex("UPDATE shops SET plan=%s, status='active', plan_expires_at=%s, max_products=100 WHERE id=%s",
-              (plan, exp, sid))
+        db.ex("UPDATE shops SET plan=%s, status='active', plan_expires_at=%s, max_products=%s WHERE id=%s",
+              (plan, exp, _plan_maxp(plans, plan), sid))
+    elif action == "setplan":
+        plan = str((body or {}).get("plan") or "")
+        plans = _settings().get("plans") or {}
+        if plan not in plans:
+            return JSONResponse({"error": "الخطة غير موجودة"}, status_code=400)
+        db.ex("UPDATE shops SET plan=%s, max_products=%s WHERE id=%s", (plan, _plan_maxp(plans, plan), sid))
     elif action == "remind":
         if not shop.get("owner_tg"):
             return JSONResponse({"error": "صاحب المتجر ما عنده حساب تلغرام مسجّل"}, status_code=400)
@@ -382,3 +410,204 @@ async def admin_shop(request: Request):
     else:
         return JSONResponse({"error": "bad action"}, status_code=400)
     return {"ok": True}
+
+
+# ---------------- admin settings / broadcast / orders ----------------
+
+import re as _re
+
+_SETTING_LIMITS = (("trial_days", 0, 365), ("trial_max_products", 0, 100000))
+
+
+def _clean_settings(body):
+    out = {}
+    if not isinstance(body, dict):
+        raise ValueError("بيانات غير صحيحة")
+    if "plans" in body:
+        plans = body.get("plans")
+        if not isinstance(plans, dict):
+            raise ValueError("الخطط غير صحيحة")
+        clean = {}
+        for k, v in plans.items():
+            key = str(k or "").strip().lower()
+            if not _re.match(r"^[a-z0-9_-]{1,20}$", key):
+                raise ValueError("مفتاح الخطة لازم حروف إنجليزية صغيرة وأرقام و - أو _ فقط (حتى 20 حرف)")
+            if key in clean:
+                raise ValueError("مفتاح الخطة مكرر: " + key)
+            if not isinstance(v, dict):
+                continue
+            name = str(v.get("name") or "").strip()[:40]
+            if not name:
+                raise ValueError("اسم الخطة مطلوب")
+            try:
+                price = int(float(v.get("price_yer") or 0))
+                maxp = int(float(v.get("max_products") or 0))
+            except Exception:
+                raise ValueError("سعر أو حد المنتجات غير صحيح في الخطة " + name)
+            if price < 0 or maxp < 0:
+                raise ValueError("السعر والحد لا يكونون سالبين")
+            clean[key] = {"name": name, "price_yer": price, "max_products": maxp}
+        if not clean:
+            raise ValueError("لازم تبقى خطة واحدة على الأقل")
+        out["plans"] = clean
+    for k, lo, hi in _SETTING_LIMITS:
+        if k in body:
+            try:
+                val = int(float(body.get(k) or 0))
+            except Exception:
+                raise ValueError("قيمة غير صحيحة: " + k)
+            out[k] = max(lo, min(hi, val))
+    for k, lim in (("wallet_number", 60), ("wallet_name", 80), ("brand", 120)):
+        if k in body:
+            out[k] = str(body.get(k) or "").strip()[:lim]
+    return out
+
+
+@router.get("/api/admin/settings")
+async def admin_get_settings(request: Request):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return {"settings": _settings()}
+
+
+@router.post("/api/admin/settings")
+async def admin_set_settings(request: Request):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "بيانات غير صحيحة"}, status_code=400)
+    try:
+        clean = _clean_settings(body or {})
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    for k, v in clean.items():
+        db.set_setting(k, v)
+    return {"ok": True, "settings": _settings()}
+
+
+@router.get("/api/admin/orders")
+async def admin_orders(request: Request, limit: int = 50):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        limit = max(1, min(200, int(limit or 50)))
+    except Exception:
+        limit = 50
+    rows = db.q("""SELECT o.id, o.code, o.shop_id, o.customer_name, o.customer_phone, o.address, o.total,
+                          o.items, o.status, o.created_at, s.name AS shop_name, s.code AS shop_code
+                   FROM orders o LEFT JOIN shops s ON s.id=o.shop_id
+                   ORDER BY o.id DESC LIMIT %s""", (limit,))
+    out = []
+    for o in rows:
+        items = o.get("items") or []
+        try:
+            cnt = len(items) if isinstance(items, list) else 0
+        except Exception:
+            cnt = 0
+        out.append({
+            "id": o["id"], "code": o["code"], "shop_id": o["shop_id"], "shop_name": o["shop_name"], "shop_code": o["shop_code"],
+            "customer_name": o["customer_name"], "customer_phone": o["customer_phone"], "address": o["address"],
+            "total": float(o["total"] or 0), "items_count": cnt, "status": o["status"],
+            "status_label": cfg.ORDER_STATUS.get(o["status"], o["status"]),
+            "created_at": o["created_at"].isoformat() if o["created_at"] else None,
+        })
+    return {"orders": out, "count": len(out)}
+
+
+@router.post("/api/admin/broadcast")
+async def admin_broadcast(request: Request):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "بيانات غير صحيحة"}, status_code=400)
+    body = body or {}
+    target = str(body.get("target") or "")
+    raw_text = str(body.get("text") or "").strip()
+    if not raw_text:
+        return JSONResponse({"error": "نص الرسالة فارغ"}, status_code=400)
+    if len(raw_text) > 3500:
+        return JSONResponse({"error": "الرسالة طويلة (الحد 3500 حرف)"}, status_code=400)
+    copy_me = bool(body.get("copy_me"))
+    now = datetime.now(timezone.utc)
+    soon_limit = now + timedelta(days=3)
+    shops = db.q("SELECT * FROM shops ORDER BY id")
+    recips = []  # (chat_id, shop or None)
+    if target in ("owners", "owners_open", "owners_trial", "owners_ending"):
+        seen = set()
+        for s in shops:
+            if not s.get("owner_tg") or int(s["owner_tg"]) in seen:
+                continue
+            ok = False
+            if target == "owners":
+                ok = True
+            elif target == "owners_open":
+                ok = db.shop_open(s)
+            elif target == "owners_trial":
+                ok = s["status"] == "trial"
+            elif target == "owners_ending":
+                ok = (s["status"] == "expired"
+                      or (s["trial_ends_at"] and now < s["trial_ends_at"] <= soon_limit)
+                      or (s["plan_expires_at"] and now < s["plan_expires_at"] <= soon_limit))
+            if ok:
+                seen.add(int(s["owner_tg"]))
+                recips.append((int(s["owner_tg"]), s))
+    elif target == "customers":
+        rows = db.q("SELECT DISTINCT customer_tg FROM orders WHERE customer_tg IS NOT NULL")
+        for r in rows:
+            try:
+                recips.append((int(r["customer_tg"]), None))
+            except Exception:
+                pass
+    elif target == "shop":
+        try:
+            sid = int(body.get("shop_id") or 0)
+        except Exception:
+            sid = 0
+        s = next((x for x in shops if int(x["id"]) == sid), None)
+        if not s:
+            return JSONResponse({"error": "المتجر غير موجود"}, status_code=404)
+        if not s.get("owner_tg"):
+            return JSONResponse({"error": "صاحب المتجر ما عنده حساب تلغرام مسجّل"}, status_code=400)
+        recips.append((int(s["owner_tg"]), s))
+    else:
+        return JSONResponse({"error": "الفئة غير معروفة"}, status_code=400)
+    if not recips:
+        return JSONResponse({"error": "ما في مستلمين لهذه الفئة حالياً"}, status_code=400)
+
+    safe_text = tg.esc(raw_text)
+
+    def render(shop):
+        t = safe_text
+        if shop is not None:
+            t = t.replace("{shop}", tg.esc(shop["name"] or "")).replace("{owner}", tg.esc(shop.get("owner_name") or ""))
+        else:
+            t = t.replace("{shop}", "").replace("{owner}", "")
+        return t
+
+    sent = 0
+    failed = 0
+    for chat_id, shop in recips:
+        try:
+            r = await tg.send_message(chat_id, render(shop))
+            if (r or {}).get("ok"):
+                sent += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+            log.exception("broadcast send failed")
+        await asyncio.sleep(0.05)
+    copy_ok = False
+    if copy_me and cfg.ADMIN_TG:
+        try:
+            head = "📋 نسخة من رسالة الإذاعة — المستلمون: " + str(len(recips)) + " — أُرسل: " + str(sent) + " — فشل: " + str(failed)
+            r = await tg.send_message(cfg.ADMIN_TG, head + "\n\n" + render(None))
+            copy_ok = bool((r or {}).get("ok"))
+        except Exception:
+            copy_ok = False
+    return {"ok": True, "targets": len(recips), "sent": sent, "failed": failed, "copy_me": copy_ok}
+
