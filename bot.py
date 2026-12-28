@@ -240,9 +240,12 @@ async def send_link_card(tg_id, shop):
             f"أو رابط المتجر المباشر:\n<code>{tg.esc(store_url(shop))}</code>\n\n"
             f"📷 رمز QR مرفق — اطبعه وعلّقه في المحل.")
     markup = tg.kb([[tg.btn("📱 فتح المتجر", url=store_url(shop))]])
+    sent = None
     try:
-        await tg.send_photo(tg_id, qr_url(shop), caption=text, reply_markup=markup)
+        sent = await tg.send_photo(tg_id, qr_url(shop), caption=text, reply_markup=markup)
     except Exception:
+        sent = None
+    if not sent or not sent.get("ok"):
         await tg.send_message(tg_id, text, markup)
 
 
