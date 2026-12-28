@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#12243b">
+<title>المتجر</title>
+<link rel="stylesheet" href="/static/store.css">
+</head>
+<body>
+<div id="app">
+  <header class="hero">
+    <div class="hero-top">
+      <div class="logo">🛍️</div>
+      <div>
+        <h1 id="shopName">جاري التحميل...</h1>
+        <div class="meta" id="shopMeta"></div>
+      </div>
+      <a id="callLink" class="call hidden" href="#">📞</a>
+    </div>
+    <div class="search-wrap"><input id="search" type="search" placeholder="ابحث عن منتج..." autocomplete="off"></div>
+  </header>
+
+  <div id="closedBox" class="closed hidden">
+    <div class="big">⏸️</div>
+    <h2>المتجر متوقف مؤقتاً</h2>
+    <p>حاول مرة ثانية لاحقاً.</p>
+  </div>
+
+  <main id="main">
+    <div id="chips" class="chips"></div>
+    <section id="products" class="grid"></section>
+    <div id="empty" class="empty hidden">لا توجد منتجات تطابق بحثك.</div>
+  </main>
+
+  <div id="cartBar" class="cart-bar hidden">
+    <div class="cart-info"><span class="cart-count" id="cartCount">0</span><span>السلة</span></div>
+    <div class="cart-total"><span id="cartTotal">0</span> ريال</div>
+    <button class="btn gold" id="openCart">عرض السلة</button>
+  </div>
+
+  <div id="overlay" class="overlay hidden"></div>
+
+  <section id="cartSheet" class="sheet hidden">
+    <div class="sheet-head"><h3>🛒 سلة الطلبات</h3><button class="x" data-close>✕</button></div>
+    <div id="cartItems" class="cart-items"></div>
+    <button class="btn primary wide" id="goCheckout">متابعة الطلب</button>
+  </section>
+
+  <section id="checkoutSheet" class="sheet hidden">
+    <div class="sheet-head"><h3>📝 بيانات التوصيل</h3><button class="x" data-close>✕</button></div>
+    <form id="orderForm">
+      <label>الاسم <input id="cName" required minlength="2" placeholder="اسمك"></label>
+      <label>رقم الجوال <input id="cPhone" required inputmode="tel" placeholder="07xxxxxxxx"></label>
+      <label>العنوان / الحي <input id="cAddress" placeholder="الحي، اقرب معلم..."></label>
+      <label>ملاحظات <textarea id="cNote" rows="2" placeholder="أي تفاصيل إضافية (اختياري)"></textarea></label>
+      <div class="sum-line"><span>الإجمالي</span><b><span id="checkTotal">0</span> ريال</b></div>
+      <div class="pay-note">الدفع عند الاستلام بالتنسيق مع المحل.</div>
+      <button class="btn gold wide" id="submitOrder" type="submit">إرسال الطلب</button>
+      <div id="orderError" class="error hidden"></div>
+    </form>
+  </section>
+
+  <section id="successBox" class="success hidden">
+    <div class="tick">✅</div>
+    <h2>تم إرسال طلبك!</h2>
+    <p>رقم الطلب: <b id="orderCode"></b></p>
+    <p class="muted">المحل بيوصله طلبك على تلغرام ويتواصل معك.</p>
+    <div id="trackBox" class="track">
+      <div class="track-title">حالة الطلب</div>
+      <div id="trackStatus" class="status-pill">جديد</div>
+      <div id="trackTotal" class="muted"></div>
+    </div>
+    <button class="btn primary wide" id="trackBtn">🔄 تحديث حالة الطلب</button>
+    <button class="btn ghost wide" id="backShop">🛍 طلب جديد</button>
+  </section>
+</div>
+<script src="/static/store.js"></script>
+</body>
+</html>

@@ -1,0 +1,236 @@
+import hashlib
+import io
+import logging
+from datetime import datetime, timedelta, timezone
+
+import qrcode
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
+
+import bot
+import config as cfg
+import db
+import logic
+import tg
+
+log = logging.getLogger("shops.api")
+router = APIRouter()
+
+
+def admin_token():
+    return hashlib.sha256((cfg.SECRET_KEY + ":admin").encode()).hexdigest()
+
+
+def check_admin(request: Request, token=None):
+    t = token or request.headers.get("x-admin-token") or request.query_params.get("token")
+    return bool(t) and t == admin_token()
+
+
+@router.get("/health")
+async def health():
+    ok = True
+    try:
+        db.q1("SELECT 1 AS x")
+    except Exception:
+        ok = False
+    return {"ok": ok, "service": "shops-bot", "db": ok, "time": datetime.now(timezone.utc).isoformat()}
+
+
+@router.get("/api/shop/{code}")
+async def api_shop(code: str):
+    shop = db.get_shop_by_code(code)
+    if not shop:
+        return JSONResponse({"error": "المتجر غير موجود"}, status_code=404)
+    return {"shop": logic.shop_public(shop)}
+
+
+@router.post("/api/shop/{code}/order")
+async def api_order(code: str, request: Request):
+    shop = db.get_shop_by_code(code)
+    if not shop:
+        return JSONResponse({"error": "المتجر غير موجود"}, status_code=404)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "بيانات غير صحيحة"}, status_code=400)
+    order, err = logic.create_order(shop, payload or {})
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
+    try:
+        await bot.notify_owner_new_order(shop, order)
+    except Exception:
+        log.exception("notify owner failed")
+    return {"ok": True, "code": order["code"], "total": float(order["total"]), "status": order["status"]}
+
+
+@router.get("/api/order/{code}")
+async def api_track(code: str):
+    o = db.q1("SELECT * FROM orders WHERE code=%s", (code.upper(),))
+    if not o:
+        o = db.q1("SELECT * FROM orders WHERE code=%s", (code,))
+    if not o:
+        return JSONResponse({"error": "الطلب غير موجود"}, status_code=404)
+    shop = db.get_shop(o["shop_id"])
+    return {"order": {
+        "code": o["code"],
+        "status": o["status"],
+        "status_label": cfg.ORDER_STATUS.get(o["status"], o["status"]),
+        "total": float(o["total"] or 0),
+        "items": o["items"] or [],
+        "created_at": o["created_at"].isoformat() if o["created_at"] else None,
+        "shop_name": shop["name"] if shop else "",
+        "shop_phone": shop["phone"] if shop else "",
+    }}
+
+
+@router.get("/img/{pid}")
+async def img(pid: int):
+    row = db.q1("SELECT mime, data FROM product_photos WHERE product_id=%s", (pid,))
+    if not row:
+        return Response(status_code=404)
+    return Response(content=bytes(row["data"]), media_type=row["mime"] or "image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/qr/{code}.png")
+async def qr_png(code: str):
+    shop = db.get_shop_by_code(code)
+    if not shop:
+        return Response(status_code=404)
+    link = bot.public_link(shop)
+    qr = qrcode.QRCode(box_size=10, border=2)
+    qr.add_data(link)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="#12243b", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return Response(content=buf.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@router.get("/cron")
+async def cron(request: Request, key: str = ""):
+    if key != cfg.CRON_KEY:
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    out = await logic.expire_and_remind()
+    return {"ok": True, **out}
+
+
+# ---------------- admin web API ----------------
+
+@router.post("/api/admin/login")
+async def admin_login(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    pw = (body or {}).get("password") or ""
+    if pw != cfg.ADMIN_PASSWORD:
+        return JSONResponse({"error": "كلمة المرور غير صحيحة"}, status_code=401)
+    return {"token": admin_token()}
+
+
+@router.get("/api/admin/overview")
+async def admin_overview(request: Request):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    shops = db.q("SELECT * FROM shops ORDER BY id DESC")
+    out = []
+    totals = {"shops": len(shops), "active": 0, "trial": 0, "orders": 0, "pending_payments": 0}
+    for s in shops:
+        pc = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s", (s["id"],))["c"]
+        oc = db.q1("SELECT COUNT(*) AS c FROM orders WHERE shop_id=%s", (s["id"],))["c"]
+        on = db.q1("SELECT COUNT(*) AS c FROM orders WHERE shop_id=%s AND status='new'", (s["id"],))["c"]
+        if s["status"] == "active":
+            totals["active"] += 1
+        if s["status"] == "trial":
+            totals["trial"] += 1
+        totals["orders"] += oc
+        out.append({
+            "id": s["id"], "code": s["code"], "name": s["name"],
+            "category": cfg.CATEGORIES.get(s["category"], s["category"]),
+            "city": s["city"], "phone": s["phone"], "owner_tg": s["owner_tg"], "owner_name": s["owner_name"],
+            "status": s["status"], "plan": s["plan"],
+            "trial_ends_at": s["trial_ends_at"].isoformat() if s["trial_ends_at"] else None,
+            "plan_expires_at": s["plan_expires_at"].isoformat() if s["plan_expires_at"] else None,
+            "products": pc, "orders": oc, "orders_new": on,
+            "created_at": s["created_at"].isoformat() if s["created_at"] else None,
+            "open": db.shop_open(s),
+        })
+    pays = db.q("""SELECT p.*, s.name AS shop_name, s.code AS shop_code, s.owner_tg
+                   FROM payments p LEFT JOIN shops s ON s.id=p.shop_id
+                   ORDER BY (p.status='pending') DESC, p.id DESC LIMIT 50""")
+    payments = [{
+        "id": p["id"], "shop_id": p["shop_id"], "shop_name": p["shop_name"], "shop_code": p["shop_code"],
+        "plan": p["plan"], "amount": float(p["amount"] or 0), "ref": p["ref"], "status": p["status"],
+        "created_at": p["created_at"].isoformat() if p["created_at"] else None,
+    } for p in pays]
+    totals["pending_payments"] = sum(1 for p in payments if p["status"] == "pending")
+    return {"stats": totals, "shops": out, "payments": payments}
+
+
+@router.post("/api/admin/payment")
+async def admin_payment(request: Request):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    pid = int((body or {}).get("id") or 0)
+    action = (body or {}).get("action")
+    pay = db.q1("SELECT * FROM payments WHERE id=%s", (pid,))
+    if not pay:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if action == "approve":
+        res = logic.approve_payment(pid)
+        if not res:
+            return JSONResponse({"error": "already decided"}, status_code=400)
+        s = res["shop"]
+        if s and s["owner_tg"]:
+            await tg.send_message(s["owner_tg"],
+                                  f"🎉 تم تفعيل اشتراك <b>{tg.esc(res['plan'].get('name', pay['plan']))}</b> لمتجر <b>{tg.esc(s['name'])}</b> لمدة 30 يوماً.\nمتجرك شغّال الآن ✅")
+        return {"ok": True}
+    if action == "reject":
+        s = logic.reject_payment(pid)
+        if not s:
+            return JSONResponse({"error": "already decided"}, status_code=400)
+        if s["owner_tg"]:
+            await tg.send_message(s["owner_tg"], "لم نتمكن من التحقق من التحويل. تأكد من رقم العملية أو تواصل معنا.")
+        return {"ok": True}
+    return JSONResponse({"error": "bad action"}, status_code=400)
+
+
+@router.post("/api/admin/shop")
+async def admin_shop(request: Request):
+    if not check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    sid = int((body or {}).get("id") or 0)
+    action = (body or {}).get("action")
+    shop = db.get_shop(sid)
+    if not shop:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if action == "pause":
+        db.ex("UPDATE shops SET status='paused' WHERE id=%s", (sid,))
+    elif action == "open":
+        now = datetime.now(timezone.utc)
+        if shop["status"] == "paused":
+            if shop["plan"] == "active" and shop["plan_expires_at"] and shop["plan_expires_at"] > now:
+                new_st = "active"
+            elif shop["trial_ends_at"] and shop["trial_ends_at"] > now:
+                new_st = "trial"
+            else:
+                new_st = "expired"
+            db.ex("UPDATE shops SET status=%s WHERE id=%s", (new_st, sid))
+    elif action == "extend30":
+        now = datetime.now(timezone.utc)
+        base = max(now, shop["plan_expires_at"] or now)
+        db.ex("UPDATE shops SET plan = CASE WHEN plan='trial' THEN 'basic' ELSE plan END, status='active', plan_expires_at=%s, max_products=100 WHERE id=%s",
+              (base + timedelta(days=30), sid))
+    else:
+        return JSONResponse({"error": "bad action"}, status_code=400)
+    return {"ok": True}
