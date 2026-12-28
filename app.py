@@ -61,6 +61,12 @@ async def cron_loop():
                 _last_cron_date = today
                 out = await logic.expire_and_remind()
                 log.info("daily cron: %s", out)
+                if now.weekday() == 5:
+                    try:
+                        wr = await bot.send_weekly_reports()
+                        log.info("weekly reports: %s", wr)
+                    except Exception:
+                        log.exception("weekly reports failed")
         except asyncio.CancelledError:
             raise
         except Exception:
