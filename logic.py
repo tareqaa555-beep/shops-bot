@@ -226,6 +226,39 @@ def reject_payment(payment_id, decided_by=None):
     return db.get_shop(pay["shop_id"])
 
 
+def award_referral(new_shop_id, referrer_shop_id):
+    """Give the referring shop REFERRAL_BONUS points for a new shop. Returns (referrer_shop, bonus) or (None, 0)."""
+    try:
+        new_shop_id, referrer_shop_id = int(new_shop_id), int(referrer_shop_id)
+    except Exception:
+        return None, 0
+    if new_shop_id == referrer_shop_id:
+        return None, 0
+    ref = db.get_shop(referrer_shop_id)
+    new = db.get_shop(new_shop_id)
+    if not ref or not new:
+        return None, 0
+    if ref["owner_tg"] and new["owner_tg"] and ref["owner_tg"] == new["owner_tg"]:
+        return None, 0
+    bonus = int(cfg.REFERRAL_BONUS)
+    row = db.ex("""INSERT INTO referrals(referrer_shop,referred_shop,bonus) VALUES(%s,%s,%s)
+                  ON CONFLICT (referred_shop) DO NOTHING RETURNING id""", (ref["id"], new["id"], bonus))
+    if not row:
+        return None, 0
+    db.ex("UPDATE shops SET points=COALESCE(points,0)+%s WHERE id=%s", (bonus, ref["id"]))
+    db.ex("UPDATE shops SET referred_by=%s WHERE id=%s", (ref["id"], new["id"]))
+    return db.get_shop(ref["id"]), bonus
+
+
+def referral_stats(shop):
+    cnt = db.q1("SELECT COUNT(*) AS c FROM referrals WHERE referrer_shop=%s", (shop["id"],))["c"]
+    return {"points": int(shop.get("points") or 0), "count": cnt, "bonus": int(cfg.REFERRAL_BONUS)}
+
+
+def referral_link(shop):
+    return f"https://t.me/{cfg.BOT_USERNAME}?start=ref_{shop['code']}"
+
+
 async def expire_and_remind():
     """Daily cron: expire ended shops, remind those ending in 2 days. Returns summary counts."""
     now = now_utc()
