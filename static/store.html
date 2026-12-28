@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/store.css?v=5">
+<link rel="stylesheet" href="/static/store.css?v=6">
 </head>
 <body>
 <div id="announce" class="announce hidden"></div>
@@ -45,6 +45,12 @@
     <section id="products" class="grid"></section>
     <div id="empty" class="empty hidden">لا توجد منتجات تطابق بحثك.</div>
   </main>
+
+  <section id="catsView" class="cats-view hidden">
+    <div class="section-head"><h2>الأقسام</h2><span id="catsCountTxt" class="muted"></span></div>
+    <div id="catsGrid" class="cats-grid"></div>
+    <div id="catsEmpty" class="empty hidden">لا توجد أقسام بعد.</div>
+  </section>
 
   <div id="cartBar" class="cart-bar hidden">
     <div class="cart-info"><span class="cart-count" id="cartCount">0</span><span class="cart-lbl">في السلة</span></div>
@@ -110,7 +116,6 @@
     <button class="btn ghost wide" id="backShop">طلب جديد</button>
   </section>
 
-  <button id="aiFab" class="ai-fab hidden" type="button">🤖 اسأل المساعد</button>
   <section id="aiSheet" class="sheet hidden">
     <div class="grab"></div>
     <div class="sheet-head"><h3>🤖 مساعد المتجر</h3><button class="x" id="aiClose">✕</button></div>
@@ -122,21 +127,42 @@
   </section>
 
   <footer class="foot">تصميم وتطوير <a href="tel:773201030">Creative Media</a></footer>
+  <div id="toast" class="toast" role="status"></div>
 </div>
-<script src="/static/store.js?v=4"></script>
+
+<nav id="tabbar" class="tabbar hidden" aria-label="تنقل المتجر">
+  <button class="tab active" data-tab="home" type="button">
+    <span class="tab-ic"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V21h13V9.5"/><path d="M10 21v-6h4v6"/></svg></span>
+    <span>المتجر</span>
+  </button>
+  <button class="tab" data-tab="cats" type="button">
+    <span class="tab-ic"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2.2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2.2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2.2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2.2"/></svg></span>
+    <span>الأقسام</span>
+  </button>
+  <button class="tab" data-tab="cart" type="button">
+    <span class="tab-ic"><svg viewBox="0 0 24 24"><circle cx="9" cy="20" r="1.3"/><circle cx="18" cy="20" r="1.3"/><path d="M2.5 3.5h2.7l2.4 11.8h10.6l2-8.3H6.3"/></svg><i class="tab-badge hidden" id="tabCartBadge">0</i></span>
+    <span>السلة</span>
+  </button>
+  <button class="tab" data-tab="orders" type="button">
+    <span class="tab-ic"><svg viewBox="0 0 24 24"><path d="M6 2.5h12v19l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg></span>
+    <span>طلباتي</span>
+  </button>
+  <button class="tab" data-tab="ai" type="button">
+    <span class="tab-ic"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.8 4.8 1.9-4.8 1.9L12 16.4l-1.9-4.8-4.8-1.9 4.8-1.9z"/><path d="M19 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg></span>
+    <span>المساعد</span>
+  </button>
+</nav>
+<script src="/static/store.js?v=5"></script>
 <script>
 (function(){
   var code = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
   var $ = function(id){ return document.getElementById(id); };
-  var fab = $('aiFab'), sheet = $('aiSheet'), log = $('aiLog'), form = $('aiForm'), q = $('aiQ');
-  if (!fab) return;
+  var sheet = $('aiSheet'), log = $('aiLog'), form = $('aiForm'), q = $('aiQ');
+  if (!sheet) return;
   var busy = false;
-  fetch('/api/shop/' + encodeURIComponent(code)).then(function(r){ return r.json(); }).then(function(j){
-    if (j && j.shop && j.shop.open) fab.classList.remove('hidden');
-  }).catch(function(){});
-  function close(){ sheet.classList.add('hidden'); fab.classList.remove('hidden'); }
-  fab.onclick = function(){ sheet.classList.remove('hidden'); fab.classList.add('hidden'); q.focus(); };
-  $('aiClose').onclick = close;
+  window.openAssistant = function(){ sheet.classList.remove('hidden'); q.focus(); };
+  window.closeAssistant = function(){ sheet.classList.add('hidden'); };
+  $('aiClose').onclick = window.closeAssistant;
   function add(cls, text){
     var d = document.createElement('div'); d.className = 'ai-msg ' + cls; d.textContent = text;
     log.appendChild(d); log.scrollTop = log.scrollHeight; return d;
