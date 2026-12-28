@@ -108,6 +108,38 @@ CREATE TABLE IF NOT EXISTS referrals (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_shop);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_tg BIGINT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS coupon_code TEXT DEFAULT '';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount NUMERIC(12,2) DEFAULT 0;
+CREATE TABLE IF NOT EXISTS coupons (
+  id BIGSERIAL PRIMARY KEY,
+  shop_id BIGINT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  kind TEXT DEFAULT 'pct',
+  value NUMERIC(12,2) DEFAULT 0,
+  min_total NUMERIC(12,2) DEFAULT 0,
+  max_uses INT DEFAULT 0,
+  used INT DEFAULT 0,
+  active BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  UNIQUE(shop_id, code)
+);
+CREATE INDEX IF NOT EXISTS idx_coupons_shop ON coupons(shop_id);
+CREATE TABLE IF NOT EXISTS ratings (
+  id BIGSERIAL PRIMARY KEY,
+  shop_id BIGINT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  order_id BIGINT UNIQUE NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  stars INT NOT NULL,
+  comment TEXT DEFAULT '',
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ratings_shop ON ratings(shop_id);
+CREATE TABLE IF NOT EXISTS shop_visits (
+  shop_id BIGINT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  day DATE NOT NULL,
+  count INT DEFAULT 0,
+  PRIMARY KEY (shop_id, day)
+);
 """
 
 
