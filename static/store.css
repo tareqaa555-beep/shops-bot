@@ -102,3 +102,20 @@ form input:focus,form textarea:focus{box-shadow:inset 0 0 0 2px var(--gold2)}
 .ai-form input{flex:1;min-width:0;border:1px solid var(--line);border-radius:14px;padding:11px 12px;font:inherit}
 .ai-form .btn{width:auto;padding:11px 16px}
 @media(min-width:640px){.grid{grid-template-columns:repeat(3,1fr)}.cart-bar{max-width:896px;right:0;left:0;margin:0 auto}.sheet{max-width:540px;margin:0 auto}.ai-fab{left:calc(50% - 448px)}}
+.coupon-row{display:flex;gap:8px;margin-top:12px}
+.coupon-row input{flex:1;min-width:0;border:none;border-radius:14px;padding:12px 14px;font-family:inherit;font-size:14px;background:#f1f3f6;color:var(--text);outline:none}
+.coupon-row input:focus{box-shadow:inset 0 0 0 2px var(--gold2)}
+.coupon-row .btn{padding:12px 16px;white-space:nowrap}
+.coupon-msg{font-size:12.5px;font-weight:700;margin-top:8px;padding:8px 12px;border-radius:12px;line-height:1.6}
+.coupon-msg.ok{background:#e8f7ef;color:#0f7a4a}
+.coupon-msg.err{background:#fdeceb;color:#a4261e}
+.rate-box{margin-top:16px;padding:16px;border-radius:18px;background:#f7f8fa;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}
+.rate-title{font-size:13.5px;font-weight:800;color:var(--ink)}
+.rate-stars{display:flex;justify-content:center;gap:4px}
+.rate-stars button{border:none;background:transparent;font-size:30px;line-height:1;color:#d9dee5;cursor:pointer;padding:2px 3px;transition:transform .12s,color .12s}
+.rate-stars button.on{color:var(--gold)}
+.rate-stars button:active{transform:scale(1.15)}
+.rate-box textarea{width:100%;border:none;border-radius:14px;padding:11px 13px;font-family:inherit;font-size:13.5px;background:#fff;color:var(--text);outline:none;resize:none}
+.rate-box textarea:focus{box-shadow:inset 0 0 0 2px var(--gold2)}
+.rate-box .btn.wide{margin-top:0}
+
