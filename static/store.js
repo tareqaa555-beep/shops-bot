@@ -1,7 +1,7 @@
 (function(){
   const code = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
   const $ = (id) => document.getElementById(id);
-  const state = { shop: null, products: [], cart: {}, filter: 'all', search: '' };
+  const state = { shop: null, products: [], cart: {}, filter: 'all', search: '', coupon: '', discount: 0 };
   const LS_CART = 'shops_cart_' + code;
   const LS_LAST = 'shops_last_order_' + code;
 
@@ -76,7 +76,8 @@
     } else {
       $('shopLogo').textContent = (s.name || 'م').trim().charAt(0);
     }
-    $('shopMeta').textContent = [s.category, s.city].filter(Boolean).join(' · ');
+    const ratingTxt = s.rating && s.rating.count ? ('⭐ ' + Number(s.rating.avg).toFixed(1) + ' (' + s.rating.count + ' تقييم)') : '';
+    $('shopMeta').textContent = [ratingTxt, s.category, s.city].filter(Boolean).join(' · ');
     const tg = $('shopTagline');
     if (s.tagline) { tg.textContent = s.tagline; tg.classList.remove('hidden'); } else { tg.classList.add('hidden'); }
     const hrs = $('shopHours');
@@ -143,6 +144,7 @@
     lsSet(LS_CART, state.cart);
     renderProducts();
     renderCartBar();
+    if (state.coupon) applyCoupon(true);
   }
 
   function cartLines() {
@@ -159,8 +161,9 @@
     const subtotal = lines.reduce((a, l) => a + l.qty * l.price, 0);
     const s = state.shop || {};
     const fee = count > 0 ? Number(s.delivery_fee || 0) : 0;
-    const total = subtotal + fee;
-    return { lines, count, subtotal, fee, total };
+    const discount = Math.min(Number(state.discount || 0), subtotal);
+    const total = subtotal - discount + fee;
+    return { lines, count, subtotal, fee, discount, total };
   }
 
   function renderCartBar() {
@@ -183,6 +186,9 @@
   function fillCheckoutTotals() {
     const t = cartTotals();
     $('checkSub').textContent = fmt(t.subtotal);
+    $('checkDiscLine').classList.toggle('hidden', !(t.discount > 0));
+    $('checkDisc').textContent = fmt(t.discount);
+    if ($('checkDiscTag')) $('checkDiscTag').textContent = state.coupon || '';
     $('checkFeeLine').classList.toggle('hidden', !(t.fee > 0));
     $('checkFee').textContent = fmt(t.fee);
     $('checkTotal').textContent = fmt(t.total);
@@ -190,7 +196,7 @@
   }
 
   function renderCartSheet() {
-    const { lines, total, fee } = cartTotals();
+    const { lines, total, fee, discount } = cartTotals();
     if (!lines.length) { closeSheets(); return; }
     $('cartItems').innerHTML = lines.map(l =>
       '<div class="cart-item"><div class="ci-name">' + esc(l.name) + '<div class="ci-price">' + fmt(l.price) + ' ريال</div></div>' +
@@ -198,10 +204,47 @@
     ).join('');
     $('cartItems').querySelectorAll('[data-cinc]').forEach(b => b.onclick = () => { changeQty(+b.dataset.cinc, 1); renderCartSheet(); });
     $('cartItems').querySelectorAll('[data-cdec]').forEach(b => b.onclick = () => { changeQty(+b.dataset.cdec, -1); renderCartSheet(); });
+    if ($('couponCode')) $('couponCode').value = state.coupon || '';
+    $('cartDiscLine').classList.toggle('hidden', !(discount > 0));
+    $('cartDisc').textContent = fmt(discount);
+    if ($('cartDiscTag')) $('cartDiscTag').textContent = state.coupon || '';
     $('cartFeeLine').classList.toggle('hidden', !(fee > 0));
     $('cartFee').textContent = fmt(fee);
     if ($('cartSheetTotal')) $('cartSheetTotal').textContent = fmt(total);
   }
+
+  function couponMsg(text, ok) {
+    const el = $('couponMsg');
+    if (!el) return;
+    if (!text) { el.classList.add('hidden'); return; }
+    el.textContent = text;
+    el.className = 'coupon-msg ' + (ok ? 'ok' : 'err');
+  }
+
+  async function applyCoupon(silent) {
+    const raw = silent ? state.coupon : ($('couponCode').value || '').trim();
+    if (!raw) { state.coupon = ''; state.discount = 0; couponMsg('', true); renderCartSheet(); return; }
+    const lines = cartLines();
+    if (!lines.length) return;
+    try {
+      const r = await fetch('/api/shop/' + encodeURIComponent(code) + '/coupon', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ coupon: raw, items: lines.map(l => ({ id: l.id, qty: l.qty })) })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        state.coupon = ''; state.discount = 0;
+        couponMsg(j.error || 'كود الخصم غير صحيح', false);
+        renderCartSheet(); return;
+      }
+      state.coupon = j.code; state.discount = Number(j.discount || 0);
+      couponMsg('✅ تم تطبيق كوبون ' + j.code + ' — خصم ' + fmt(j.discount) + ' ريال', true);
+      renderCartSheet();
+    } catch (ex) {
+      if (!silent) couponMsg('ما قدرنا نتحقق من الكود، جرب مرة ثانية', false);
+    }
+  }
+  if ($('applyCoupon')) $('applyCoupon').onclick = () => applyCoupon(false);
 
   $('openCart').onclick = () => { renderCartSheet(); openSheet('cartSheet'); };
   $('goCheckout').onclick = () => { $('cartSheet').classList.add('hidden'); fillCheckoutTotals(); openSheet('checkoutSheet'); };
@@ -226,6 +269,7 @@
       phone: $('cPhone').value.trim(),
       address: $('cAddress').value.trim(),
       note: $('cNote').value.trim(),
+      coupon: state.coupon || '',
       items: lines.map(l => ({ id: l.id, qty: l.qty }))
     };
     const btn = $('submitOrder');
@@ -237,6 +281,7 @@
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || 'تعذر إرسال الطلب');
       state.cart = {};
+      state.coupon = ''; state.discount = 0;
       lsSet(LS_CART, {});
       renderProducts(); renderCartBar(); closeSheets();
       showSuccess(j.code, j.total, 'new');
@@ -270,10 +315,35 @@
       if (r.ok && j.order) {
         $('trackStatus').textContent = STATUS_LABELS[j.order.status] || j.order.status_label;
         $('trackTotal').textContent = 'الإجمالي: ' + fmt(j.order.total) + ' ريال — ' + (j.order.shop_name || '');
+        const rb = $('rateBox');
+        if (rb) {
+          if (j.order.status === 'delivered' && !j.order.rating) rb.classList.remove('hidden');
+          else rb.classList.add('hidden');
+        }
       }
     } catch (e) {}
   }
 
+  let chosenStars = 0;
+  function paintStars(n) {
+    document.querySelectorAll('#rateStars button').forEach(b => b.classList.toggle('on', +b.dataset.star <= n));
+  }
+  document.querySelectorAll('#rateStars button').forEach(b => b.onclick = () => { chosenStars = +b.dataset.star; paintStars(chosenStars); });
+  if ($('rateSubmit')) $('rateSubmit').onclick = async () => {
+    const last = lsGet(LS_LAST, null);
+    if (!last) return;
+    if (!chosenStars) { $('rateMsg').textContent = 'اختر عدد النجوم أولاً'; return; }
+    try {
+      const r = await fetch('/api/order/' + encodeURIComponent(last.code) + '/rate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stars: chosenStars, comment: ($('rateComment').value || '').trim() })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { $('rateMsg').textContent = j.error || 'ما قدرنا نرسل التقييم'; return; }
+      $('rateBox').classList.add('hidden');
+      $('trackTotal').textContent = $('trackTotal').textContent + ' ✅ شكراً لتقييمك (' + chosenStars + '★)';
+    } catch (ex) { $('rateMsg').textContent = 'صار خطأ، جرب مرة ثانية'; }
+  };
   $('trackBtn').onclick = trackOrder;
   $('backShop').onclick = () => {
     $('successBox').classList.add('hidden');
