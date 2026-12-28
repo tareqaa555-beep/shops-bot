@@ -107,10 +107,17 @@
     paintTabs();
   }
 
+  function allCats() {
+    const out = [];
+    ((state.shop && state.shop.cats) || []).forEach(c => { c = String(c || '').trim(); if (c && !out.includes(c)) out.push(c); });
+    state.products.forEach(p => { const c = (p.category || '').trim(); if (c && !out.includes(c)) out.push(c); });
+    return out;
+  }
+
   function renderChips() {
     const box = $('chips');
     if (state.shop && state.shop.show_categories === false) { box.innerHTML = ''; return; }
-    const cats = [...new Set(state.products.map(p => p.category).filter(Boolean))];
+    const cats = allCats().filter(c => state.products.some(p => (p.category || '').trim() === c));
     if (!cats.length) { box.innerHTML = ''; return; }
     box.innerHTML = '<button class="chip' + (state.filter === 'all' ? ' active' : '') + '" data-cat="all">الكل</button>' +
       cats.map(c => '<button class="chip' + (state.filter === c ? ' active' : '') + '" data-cat="' + esc(c) + '">' + esc(c) + '</button>').join('');
@@ -200,12 +207,12 @@
 
   function renderCats() {
     const grid = $('catsGrid');
-    const cats = [];
+    const cats = allCats().map(name => ({ name: name, count: 0, img: '' }));
     state.products.forEach(p => {
       const c = (p.category || '').trim();
       if (!c) return;
-      let f = cats.find(x => x.name === c);
-      if (!f) { f = { name: c, count: 0, img: '' }; cats.push(f); }
+      const f = cats.find(x => x.name === c);
+      if (!f) return;
       f.count++;
       if (!f.img && p.photo) f.img = p.photo;
     });
@@ -214,7 +221,7 @@
     grid.innerHTML = cats.map(c =>
       '<button class="cat-card" data-cat="' + esc(c.name) + '" type="button">' +
         (c.img ? '<img loading="lazy" src="' + esc(c.img) + '" alt="' + esc(c.name) + '">' : '<span class="cat-ph">🗂</span>') +
-        '<span class="cat-name">' + esc(c.name) + '</span><span class="cat-count">' + c.count + ' منتج</span>' +
+        '<span class="cat-name">' + esc(c.name) + '</span><span class="cat-count">' + (c.count ? c.count + ' منتج' : 'قريباً') + '</span>' +
       '</button>').join('');
     grid.querySelectorAll('.cat-card').forEach(b => b.onclick = () => {
       state.filter = b.dataset.cat;
