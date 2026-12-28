@@ -2,6 +2,8 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+from urllib.parse import quote
+
 import config as cfg
 import db
 import logic
@@ -67,16 +69,19 @@ def dashboard(tg_id, shop):
     new_orders = db.q1("SELECT COUNT(*) AS c FROM orders WHERE shop_id=%s AND status='new'", (shop["id"],))["c"]
     lim = db.product_limit(shop)
     lim_txt = "غير محدود" if lim == 0 else str(lim)
+    pts = int(shop.get("points") or 0)
     text = (f"🏪 <b>{tg.esc(shop['name'])}</b>\n"
             f"{shop_plan_text(shop)}\n"
             f"🛍 المنتجات: {cnt} / {lim_txt}\n"
-            f"🧾 الطلبات الجديدة: {new_orders}\n\n"
+            f"🧾 الطلبات الجديدة: {new_orders}\n"
+            f"🎁 نقاطك: {pts}\n\n"
             f"اختر ما تريد:")
     rows = [
         [tg.btn("🛍 المنتجات", callback_data="prod:list:0"), tg.btn(f"🧾 الطلبات ({new_orders})", callback_data="orders:list:0")],
         [tg.btn("➕ إضافة منتج", callback_data="prod:add"), tg.btn("🔗 رابط المتجر و QR", callback_data="link")],
         [tg.btn("🎨 تخصيص المتجر", callback_data="cust:home"), tg.btn("✏️ الإعدادات", callback_data="settings")],
-        [tg.btn("💳 الاشتراك", callback_data="sub"), tg.btn("📱 فتح المتجر", url=store_url(shop))],
+        [tg.btn(f"🎁 الإحالة والنقاط ({pts})", callback_data="ref:home"), tg.btn("💳 الاشتراك", callback_data="sub")],
+        [tg.btn("📱 فتح المتجر", url=store_url(shop))],
     ]
     return text, tg.kb(rows)
 
@@ -124,6 +129,19 @@ async def handle_start(msg):
         if s:
             await show_store_card(tg_id, s)
             return
+    if payload.startswith("ref_"):
+        code = payload[4:]
+        ref = db.get_shop_by_code(code)
+        if shop:
+            await send_dashboard(tg_id, shop)
+            return
+        if ref:
+            db.set_state(tg_id, "reg_name", {"ref_by": ref["id"], "ref_name": ref["name"]})
+            await tg.send_message(tg_id,
+                                  f"🎁 وصلت عبر دعوة متجر <b>{tg.esc(ref['name'])}</b>.\n"
+                                  f"أنشئ متجرك الإلكتروني الآن — صاحب الدعوة يحصل على {cfg.REFERRAL_BONUS} نقطة عند إكمال متجرك.")
+            await tg.send_message(tg_id, "✍️ اكتب اسم متجرك كما سيظهر للعملاء:")
+            return
     if shop:
         db.clear_state(tg_id)
         await send_dashboard(tg_id, shop)
@@ -142,7 +160,11 @@ async def reg_start(tg_id):
     if shop:
         await send_dashboard(tg_id, shop)
         return
-    db.set_state(tg_id, "reg_name", {})
+    st = db.get_state(tg_id)
+    keep = {}
+    if st and (st["state"] or "") == "reg_name" and (st["data"] or {}).get("ref_by"):
+        keep = {"ref_by": st["data"]["ref_by"], "ref_name": st["data"].get("ref_name") or ""}
+    db.set_state(tg_id, "reg_name", keep)
     await tg.send_message(tg_id, "✍️ اكتب اسم متجرك كما سيظهر للعملاء:")
 
 
@@ -227,6 +249,17 @@ async def create_shop_from_state(tg_id, data, msg_from=None):
                   owner_name.strip(), trial_ends, max_products))
     db.clear_state(tg_id)
     await tg.send_message(tg_id, f"🎉 مبروك! متجر <b>{tg.esc(shop['name'])}</b> صار جاهز.\nتجربتك المجانية {trial_days} يوماً.")
+    ref_by = data.get("ref_by")
+    if ref_by:
+        try:
+            ref_shop, bonus = logic.award_referral(shop["id"], ref_by)
+            if ref_shop and ref_shop.get("owner_tg"):
+                await tg.send_message(ref_shop["owner_tg"],
+                                      f"🎉 متجر <b>{tg.esc(shop['name'])}</b> انضم عبر رابط الإحالة تبعك.\n"
+                                      f"حصلت على <b>{bonus} نقطة</b>! مجموع نقاطك: {int(ref_shop.get('points') or 0)}.",
+                                      tg.kb([[tg.btn("🎁 الإحالة والنقاط", callback_data="ref:home")]]))
+        except Exception:
+            log.exception("award_referral failed")
     await send_dashboard(tg_id, shop)
     await send_link_card(tg_id, shop)
     await notify_admin_new_shop(shop)
@@ -245,6 +278,25 @@ async def send_link_card(tg_id, shop):
         sent = None
     if not sent or not sent.get("ok"):
         await tg.send_message(tg_id, text, markup)
+
+
+async def show_referral(tg_id, shop, edit_message_id=None):
+    st = logic.referral_stats(shop)
+    link = logic.referral_link(shop)
+    share_text = "أنشئ متجرك الإلكتروني في دقيقة عبر بوت المتاجر اليمنية 🏪"
+    share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
+    text = (f"🎁 <b>الإحالة والنقاط</b>\n\n"
+            f"نقاطك: <b>{st['points']}</b>\n"
+            f"متاجر انضمت عبر دعوتك: <b>{st['count']}</b>\n\n"
+            f"شارك رابطك مع أصحاب المحلات. كل متجر ينشئ حسابه عبر رابطك يحصل متجرك على <b>{st['bonus']} نقطة</b>.\n\n"
+            f"رابط الإحالة:\n<code>{tg.esc(link)}</code>")
+    rows = [[tg.btn("📤 مشاركة رابط الإحالة", url=share_url)],
+            [tg.btn("🏠 الرئيسية", callback_data="menu:home")]]
+    if edit_message_id:
+        res = await tg.edit_message(tg_id, edit_message_id, text, tg.kb(rows))
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, text, tg.kb(rows))
 
 
 async def notify_admin_new_shop(shop):
@@ -1355,379 +1407,4 @@ async def cust_text_step(tg_id, msg, field):
         save_meta(shop["id"], whatsapp=digits)
         db.clear_state(tg_id)
         await tg.send_message(tg_id, "✅ تم حفظ رقم الواتساب.")
-        await show_cust(tg_id, db.get_shop(shop["id"]))
-        return
-    if text in clear_words:
-        save_meta(shop["id"], **{key: None})
-        db.clear_state(tg_id)
-        await tg.send_message(tg_id, "✅ تم الحذف.")
-        await show_cust(tg_id, db.get_shop(shop["id"]))
-        return
-    val = text[:maxlen].strip()
-    if not val:
-        await tg.send_message(tg_id, prompt)
-        return
-    save_meta(shop["id"], **{key: val})
-    db.clear_state(tg_id)
-    await tg.send_message(tg_id, "✅ تم الحفظ. شوف متجرك 👇", tg.kb([[tg.btn("📱 فتح المتجر", url=store_url(shop))], [tg.btn("↩️ تخصيص المتجر", callback_data="cust:home")]]))
-    return
-
-
-# ---------------- admin ----------------
-
-async def admin_home(tg_id):
-    if tg_id != cfg.ADMIN_TG:
-        await tg.send_message(tg_id, "هذا الأمر للمشرف فقط.")
-        return
-    shops_n = db.q1("SELECT COUNT(*) AS c FROM shops")["c"]
-    active_n = db.q1("SELECT COUNT(*) AS c FROM shops WHERE status='active'")["c"]
-    trial_n = db.q1("SELECT COUNT(*) AS c FROM shops WHERE status='trial'")["c"]
-    orders_today = db.q1("SELECT COUNT(*) AS c FROM orders WHERE created_at::date = (now() AT TIME ZONE 'Asia/Riyadh')::date")["c"]
-    pays = db.q("SELECT * FROM payments WHERE status='pending' ORDER BY id DESC LIMIT 10")
-    text = (f"👑 <b>لوحة المشرف</b>\n\n"
-            f"المتاجر: {shops_n} — فعّال: {active_n} — تجربة: {trial_n}\n"
-            f"طلبات اليوم: {orders_today}\n"
-            f"طلبات دفع معلقة: {len(pays)}\n\n"
-            f"لوحة الويب: {cfg.APP_BASE}/admin")
-    rows = []
-    for p in pays:
-        s = db.get_shop(p["shop_id"])
-        rows.append([tg.btn(f"💳 {s['name'] if s else '?'} — {fmt_price(p['amount'])} ريال ({p['ref']})", callback_data=f"pay:info:{p['id']}")])
-        rows.append([tg.btn("✅ تأكيد", callback_data=f"pay:ok:{p['id']}"), tg.btn("❌ رفض", callback_data=f"pay:no:{p['id']}")])
-    await tg.send_message(tg_id, text, tg.kb(rows) if rows else None)
-
-
-# ---------------- update router ----------------
-
-async def handle_update(upd):
-    try:
-        if "message" in upd:
-            await handle_message(upd["message"])
-        elif "callback_query" in upd:
-            await handle_callback(upd["callback_query"])
-    except Exception:
-        log.exception("handle_update failed")
-
-
-async def handle_message(msg):
-    chat = msg.get("chat") or {}
-    if chat.get("type") != "private":
-        return
-    tg_id = msg["from"]["id"]
-    text = (msg.get("text") or "").strip()
-    st = db.get_state(tg_id)
-    state = (st["state"] if st else "") or ""
-    data = (st["data"] if st else {}) or {}
-
-    if text in ("/start",) or text.startswith("/start "):
-        await handle_start(msg)
-        return
-    if text in ("/menu",):
-        shop = db.get_shop_by_owner(tg_id)
-        if shop:
-            await send_dashboard(tg_id, shop)
-        else:
-            await show_welcome(tg_id)
-        return
-    if text in ("/help",):
-        await tg.send_message(tg_id, cmd_help())
-        return
-    if text in ("/admin",):
-        await admin_home(tg_id)
-        return
-    if text in ("/id",):
-        await tg.send_message(tg_id, f"معرّفك: <code>{tg_id}</code>")
-        return
-
-    if state in ("buy_name", "buy_phone", "buy_address", "buy_note") and text:
-        await buy_step(tg_id, msg, state[4:])
-        return
-
-    shop = db.get_shop_by_owner(tg_id)
-
-    if state == "reg_name" and text:
-        if len(text) < 2:
-            await tg.send_message(tg_id, "اكتب اسم متجرك:")
-            return
-        data["name"] = text[:80]
-        data["owner_name"] = ((msg.get("from") or {}).get("first_name") or "")
-        db.set_state(tg_id, "reg_cat", data)
-        await tg.send_message(tg_id, "🏷 اختر نوع نشاط متجرك:", category_kb())
-        return
-    if state == "reg_phone":
-        await reg_phone(tg_id, msg)
-        return
-    if state == "reg_city_text" and text:
-        data["city"] = text[:40]
-        await create_shop_from_state(tg_id, data, msg.get("from"))
-        return
-    if state == "prod_name" and text:
-        await prod_name_step(tg_id, text)
-        return
-    if state == "prod_price" and text:
-        await prod_price_step(tg_id, text)
-        return
-    if state == "prod_desc" and text:
-        await prod_desc_step(tg_id, text)
-        return
-    if state == "prod_photo":
-        await prod_photo_step(tg_id, msg)
-        return
-    if state == "prod_ename" and text:
-        await prod_edit_name_step(tg_id, text)
-        return
-    if state == "prod_eprice" and text:
-        await prod_edit_price_step(tg_id, text)
-        return
-    if state == "prod_ephoto":
-        await prod_edit_photo_step(tg_id, msg)
-        return
-    if state.startswith("cust_"):
-        if shop:
-            await cust_text_step(tg_id, msg, state[5:])
-        else:
-            db.clear_state(tg_id)
-        return
-    if state == "pay_ref" and text:
-        if shop:
-            await pay_ref_step(tg_id, shop, text)
-        else:
-            db.clear_state(tg_id)
-        return
-    if state.startswith("set_") and text:
-        await settings_text_step(tg_id, text, state[4:])
-        return
-
-    # no active state: gentle prompt
-    if shop:
-        if text:
-            await tg.send_message(tg_id, "استخدم الأزرار من القائمة 👇")
-            await send_dashboard(tg_id, shop)
-    else:
-        await show_welcome(tg_id)
-
-
-async def handle_callback(cb):
-    tg_id = cb["from"]["id"]
-    data = cb.get("data") or ""
-    msg = cb.get("message") or {}
-    mid = msg.get("message_id")
-    shop = db.get_shop_by_owner(tg_id)
-
-    async def ack(t=""):
-        await tg.answer_cb(cb["id"], t)
-
-    try:
-        if data == "reg:start":
-            await ack()
-            await reg_start(tg_id)
-            return
-        if data.startswith("cat:"):
-            await ack()
-            await reg_cat(tg_id, data.split(":")[1])
-            return
-        if data.startswith("city:"):
-            await ack()
-            await reg_city(tg_id, data.split(":")[1])
-            return
-        if data == "menu:home":
-            await ack()
-            if shop:
-                await send_dashboard(tg_id, shop, mid)
-            else:
-                await show_welcome(tg_id)
-            return
-        if data.startswith("pay:ok:") or data.startswith("pay:no:"):
-            await decide_payment(cb, data.startswith("pay:ok:"))
-            return
-        if data.startswith("pay:info:"):
-            await ack()
-            return
-        if data == "admin:home":
-            await ack()
-            await admin_home(tg_id)
-            return
-        if tg_id == cfg.ADMIN_TG and data.startswith("adm:"):
-            await ack()
-            await admin_home(tg_id)
-            return
-        if data.startswith("s:"):
-            await handle_store_cb(cb, data)
-            return
-        if not shop:
-            await ack("أنشئ متجرك أولاً")
-            return
-        if data.startswith("prod:list"):
-            await ack()
-            page = int(data.split(":")[2]) if len(data.split(":")) > 2 else 0
-            await products_list(tg_id, shop, page)
-            return
-        if data == "prod:add":
-            await ack()
-            await prod_add_start(tg_id, shop)
-            return
-        if data.startswith("prod:view:"):
-            await ack()
-            await prod_view(tg_id, shop, int(data.split(":")[2]))
-            return
-        if data.startswith("prod:ename:"):
-            await ack()
-            pid = int(data.split(":")[2])
-            db.set_state(tg_id, "prod_ename", {"pid": pid, "shop_id": shop["id"]})
-            await tg.send_message(tg_id, "✍️ اكتب الاسم الجديد للمنتج:")
-            return
-        if data.startswith("prod:eprice:"):
-            await ack()
-            pid = int(data.split(":")[2])
-            db.set_state(tg_id, "prod_eprice", {"pid": pid, "shop_id": shop["id"]})
-            await tg.send_message(tg_id, "💰 اكتب السعر الجديد بالريال:")
-            return
-        if data.startswith("prod:ephoto:"):
-            await ack()
-            pid = int(data.split(":")[2])
-            db.set_state(tg_id, "prod_ephoto", {"pid": pid, "shop_id": shop["id"]})
-            await tg.send_message(tg_id, "📷 أرسل الصورة الجديدة (أو «تخطي» لحذفها):")
-            return
-        if data.startswith("prod:toggle:"):
-            await ack()
-            pid = int(data.split(":")[2])
-            db.ex("UPDATE products SET active = NOT active WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
-            await prod_view(tg_id, shop, pid)
-            return
-        if data.startswith("prod:del:"):
-            await ack()
-            pid = int(data.split(":")[2])
-            db.ex("DELETE FROM products WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
-            await tg.send_message(tg_id, "🗑 تم حذف المنتج.")
-            await products_list(tg_id, shop, 0)
-            return
-        if data.startswith("orders:list"):
-            await ack()
-            page = int(data.split(":")[2]) if len(data.split(":")) > 2 else 0
-            await orders_list(tg_id, shop, page)
-            return
-        if data.startswith("order:view:"):
-            await ack()
-            oid = int(data.split(":")[2])
-            o = db.q1("SELECT * FROM orders WHERE id=%s AND shop_id=%s", (oid, shop["id"]))
-            if o:
-                await tg.send_message(tg_id, order_text(o), order_buttons(o))
-            return
-        if data.startswith("order:st:"):
-            await ack()
-            parts = data.split(":")
-            oid, new_st = int(parts[2]), parts[3]
-            if new_st not in cfg.ORDER_STATUS:
-                return
-            o = db.q1("SELECT * FROM orders WHERE id=%s AND shop_id=%s", (oid, shop["id"]))
-            if not o:
-                return
-            logj = list(o["log"] or [])
-            logj.append({"status": new_st, "at": now_utc().isoformat()})
-            db.ex("UPDATE orders SET status=%s, log=%s::jsonb, updated_at=now() WHERE id=%s", (new_st, __import__("json").dumps(logj, ensure_ascii=False), oid))
-            o = db.q1("SELECT * FROM orders WHERE id=%s", (oid,))
-            await tg.edit_message(tg_id, mid, order_text(o), order_buttons(o))
-            return
-        if data == "link":
-            await ack()
-            await send_link_card(tg_id, shop)
-            return
-        if data == "sub":
-            await ack()
-            await show_sub(tg_id, shop)
-            return
-        if data.startswith("sub:plan:"):
-            await ack()
-            await sub_plan(tg_id, shop, data.split(":")[2])
-            return
-        if data == "settings":
-            await ack()
-            await show_settings(tg_id, shop)
-            return
-        if data in ("set:name", "set:phone", "set:city"):
-            await ack()
-            field = data.split(":")[1]
-            db.set_state(tg_id, f"set_{field}", {"shop_id": shop["id"]})
-            prompt = {"name": "✍️ اكتب اسم المتجر الجديد:", "phone": "📞 اكتب رقم الهاتف الجديد:", "city": "📍 اكتب المدينة الجديدة:"}[field]
-            await tg.send_message(tg_id, prompt)
-            return
-        if data == "set:toggle":
-            await ack()
-            await settings_toggle(tg_id, shop)
-            return
-        if data == "cust:home":
-            await ack()
-            await show_cust(tg_id, shop, mid)
-            return
-        if data == "cust:themes":
-            await ack()
-            text, markup = cust_themes_screen(shop)
-            await tg.edit_message(tg_id, mid, text, markup)
-            return
-        if data.startswith("cust:theme:"):
-            key = data.split(":")[2]
-            if key not in cfg.THEMES:
-                await ack("غير متوفر")
-                return
-            save_meta(shop["id"], theme=key, primary=None, accent=None)
-            await ack("تم تغيير اللون")
-            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
-            return
-        if data == "cust:custom":
-            await ack()
-            text = ("✏️ <b>ألوان مخصصة</b>\n\n"
-                    "الأساسي: لون العناوين والأزرار.\n"
-                    "الثانوي: لون التمييز (السلة، الشارات، زر الطلب).\n\n"
-                    "اختر أي لون تبي تغييره واكتب كوده مثل #0f766e")
-            rows = [[tg.btn("🎨 اللون الأساسي", callback_data="cust:cprimary"), tg.btn("✨ اللون الثانوي", callback_data="cust:caccent")],
-                    [tg.btn("↩️ رجوع", callback_data="cust:themes")]]
-            await tg.edit_message(tg_id, mid, text, tg.kb(rows))
-            return
-        if data in ("cust:cprimary", "cust:caccent"):
-            await ack()
-            field = "primary" if data == "cust:cprimary" else "accent"
-            db.set_state(tg_id, "cust_" + field, {"shop_id": shop["id"]})
-            label = "الأساسي" if field == "primary" else "الثانوي"
-            cur = logic.shop_prefs(shop)["theme"][field]
-            await tg.send_message(tg_id, f"🎨 اكتب كود اللون {label} بصيغة #RRGGBB (مثال: #0f766e)، أو أرسل «افتراضي» للرجوع.\nاللون الحالي: {cur}")
-            return
-        if data == "cust:logo":
-            await ack()
-            db.set_state(tg_id, "cust_logo", {"shop_id": shop["id"]})
-            await tg.send_message(tg_id, "🖼 أرسل صورة شعار متجرك (يفضل مربعة وخلفيتها واضحة). تظهر بجانب اسم متجرك في الصفحة.\nأو أرسل «حذف» لإزالة الشعار الحالي:")
-            return
-        if data == "cust:logodel":
-            await ack()
-            logic.delete_shop_logo(shop["id"])
-            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
-            return
-        if data in ("cust:tagline", "cust:announce", "cust:hours", "cust:wa", "cust:fee", "cust:min", "cust:paynote"):
-            await ack()
-            field = data.split(":")[1]
-            db.set_state(tg_id, "cust_" + field, {"shop_id": shop["id"]})
-            await tg.send_message(tg_id, CUST_PROMPTS[field][0])
-            return
-        if data.startswith("cust:tg:"):
-            key = data.split(":")[2]
-            if key in ("show_search", "show_categories", "show_call"):
-                meta = dict(shop.get("meta") or {})
-                cur = meta.get(key, True) is not False
-                save_meta(shop["id"], **{key: not cur})
-                await ack("تم")
-                await show_cust(tg_id, db.get_shop(shop["id"]), mid)
-            else:
-                await ack()
-            return
-        if data == "cust:reset":
-            await ack()
-            save_meta(shop["id"], **{k: None for k in cfg.CUSTOM_KEYS})
-            logic.delete_shop_logo(shop["id"])
-            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
-            return
-        await ack()
-    except Exception:
-        log.exception("callback failed: %s", data)
-        try:
-            await ack("صار خطأ، جرب مرة ثانية")
-        except Exception:
-            pass
+        await sh
