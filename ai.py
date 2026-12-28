@@ -40,18 +40,27 @@ async def generate(prompt, system=None, image=None, mime="image/jpeg", json_mode
     if json_mode:
         body["generationConfig"]["responseMimeType"] = "application/json"
     model = cfg.GEMINI_MODEL or "gemini-2.5-flash"
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as c:
-            r = await c.post(API_URL.format(model=model),
-                             headers={"Content-Type": "application/json", "x-goog-api-key": cfg.GEMINI_API_KEY},
-                             json=body)
-        if r.status_code != 200:
+    last_err = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as c:
+                r = await c.post(API_URL.format(model=model),
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": cfg.GEMINI_API_KEY},
+                                 json=body)
+            if r.status_code == 200:
+                return _extract_text(r.json()) or None
             log.warning("gemini %s: %s", r.status_code, r.text[:300])
-            return None
-        return _extract_text(r.json()) or None
-    except Exception:
-        log.exception("gemini call failed")
-        return None
+            if r.status_code not in (429, 500, 502, 503, 504):
+                return None
+            last_err = f"status {r.status_code}"
+        except Exception as e:
+            log.warning("gemini call failed (attempt %s): %s", attempt + 1, str(e)[:120])
+            last_err = str(e)[:120]
+        if attempt == 0:
+            import asyncio
+            await asyncio.sleep(1.5)
+    log.warning("gemini gave up: %s", last_err)
+    return None
 
 
 def _parse_json(txt):
@@ -137,8 +146,10 @@ async def ad_post(shop, product=None, offer_text=""):
     phone = shop.get("phone") or ""
     link = ""
     try:
-        import logic
-        link = logic.referral_link({"code": shop["code"]}).replace("ref_", "shop_")
+        if cfg.BOT_USERNAME:
+            link = f"https://t.me/{cfg.BOT_USERNAME}?start=shop_{shop['code']}"
+        else:
+            link = f"{cfg.APP_BASE}/s/{shop['code']}"
     except Exception:
         link = ""
     sys = ("أنت كاتب منشورات إعلانية يمني محترف. تكتب منشوراً جاهزاً للنشر على واتساب وفيسبوك وتلغرام، "
