@@ -92,6 +92,18 @@ async def img(pid: int):
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
+@router.get("/logo/{code}")
+async def logo(code: str):
+    shop = db.get_shop_by_code(code)
+    if not shop:
+        return Response(status_code=404)
+    row = db.q1("SELECT mime, data FROM shop_logos WHERE shop_id=%s", (shop["id"],))
+    if not row:
+        return Response(status_code=404)
+    return Response(content=bytes(row["data"]), media_type=row["mime"] or "image/jpeg",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
 @router.get("/qr/{code}.png")
 async def qr_png(code: str):
     shop = db.get_shop_by_code(code)
