@@ -24,7 +24,7 @@ def env(k, default=""):
 
 
 BOT_TOKEN = env("BOT_TOKEN")
-BOT_USERNAME = env("BOT_USERNAME", "").lstrip("@")
+BOT_USERNAME = env("BOT_USERNAME", "Matjareyemen_bot").lstrip("@")
 ADMIN_TG = int(env("ADMIN_TG", "980014796") or 0)
 DATABASE_URL = env("DATABASE_URL")
 ADMIN_PASSWORD = env("ADMIN_PASSWORD", "shops-admin-2026")
