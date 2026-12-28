@@ -85,6 +85,13 @@ CREATE TABLE IF NOT EXISTS payments (
   decided_at TIMESTAMPTZ,
   decided_by BIGINT
 );
+CREATE TABLE IF NOT EXISTS carts (
+  tg_id BIGINT NOT NULL,
+  shop_id BIGINT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  items JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (tg_id, shop_id)
+);
 CREATE TABLE IF NOT EXISTS bot_state (
   tg_id BIGINT PRIMARY KEY,
   state TEXT DEFAULT '',
