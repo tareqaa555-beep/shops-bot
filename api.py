@@ -168,6 +168,8 @@ async def admin_overview(request: Request):
             "products": pc, "orders": oc, "orders_new": on,
             "created_at": s["created_at"].isoformat() if s["created_at"] else None,
             "open": db.shop_open(s),
+            "points": int(s.get("points") or 0),
+            "referred_by": s.get("referred_by"),
         })
     pays = db.q("""SELECT p.*, s.name AS shop_name, s.code AS shop_code, s.owner_tg
                    FROM payments p LEFT JOIN shops s ON s.id=p.shop_id
@@ -178,6 +180,9 @@ async def admin_overview(request: Request):
         "created_at": p["created_at"].isoformat() if p["created_at"] else None,
     } for p in pays]
     totals["pending_payments"] = sum(1 for p in payments if p["status"] == "pending")
+    rr = db.q1("SELECT COUNT(*) AS c, COALESCE(SUM(bonus),0) AS s FROM referrals")
+    totals["referrals"] = rr["c"]
+    totals["points_awarded"] = int(rr["s"] or 0)
     return {"stats": totals, "shops": out, "payments": payments}
 
 
