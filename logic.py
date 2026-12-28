@@ -119,6 +119,19 @@ def shop_prefs(shop):
     }
 
 
+def shop_cats(shop):
+    """أقسام المتجر التي حددها صاحب المتجر (shops.meta.cats) بالترتيب."""
+    meta = (shop or {}).get("meta") or {}
+    raw = meta.get("cats") or []
+    out = []
+    if isinstance(raw, list):
+        for c in raw:
+            c = str(c).strip()[:40]
+            if c and c not in out:
+                out.append(c)
+    return out
+
+
 def shop_public(shop):
     """Shop data for the storefront API."""
     open_ = db.shop_open(shop)
@@ -142,6 +155,11 @@ def shop_public(shop):
                 "category": r["category"] or "",
                 "photo": photo,
             })
+    cats = shop_cats(shop)
+    for p in products:
+        c = (p.get("category") or "").strip()
+        if c and c not in cats:
+            cats.append(c)
     data = {
         "code": shop["code"],
         "name": shop["name"],
@@ -150,6 +168,7 @@ def shop_public(shop):
         "phone": shop["phone"] or "",
         "open": open_,
         "products": products,
+        "cats": cats,
         "rating": shop_rating(shop["id"]),
     }
     data.update(shop_prefs(shop))
