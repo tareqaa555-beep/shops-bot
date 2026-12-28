@@ -1,9 +1,11 @@
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 from urllib.parse import quote
 
+import ai
 import config as cfg
 import db
 import logic
@@ -79,9 +81,9 @@ def dashboard(tg_id, shop):
     rows = [
         [tg.btn("🛍 المنتجات", callback_data="prod:list:0"), tg.btn(f"🧾 الطلبات ({new_orders})", callback_data="orders:list:0")],
         [tg.btn("➕ إضافة منتج", callback_data="prod:add"), tg.btn("🔗 رابط المتجر و QR", callback_data="link")],
+        [tg.btn("🤖 مساعد الذكاء", callback_data="ai:menu"), tg.btn(f"🎁 الإحالة والنقاط ({pts})", callback_data="ref:home")],
         [tg.btn("🎨 تخصيص المتجر", callback_data="cust:home"), tg.btn("✏️ الإعدادات", callback_data="settings")],
-        [tg.btn(f"🎁 الإحالة والنقاط ({pts})", callback_data="ref:home"), tg.btn("💳 الاشتراك", callback_data="sub")],
-        [tg.btn("📱 فتح المتجر", url=store_url(shop))],
+        [tg.btn("💳 الاشتراك", callback_data="sub"), tg.btn("📱 فتح المتجر", url=store_url(shop))],
     ]
     return text, tg.kb(rows)
 
@@ -355,6 +357,7 @@ async def prod_view(tg_id, shop, pid):
     rows = [
         [tg.btn("✏️ تعديل الاسم", callback_data=f"prod:ename:{p['id']}"), tg.btn("💰 تعديل السعر", callback_data=f"prod:eprice:{p['id']}")],
         [tg.btn("🖼 تغيير الصورة", callback_data=f"prod:ephoto:{p['id']}"), tg.btn("⏸ إيقاف" if p["active"] else "▶️ تشغيل", callback_data=f"prod:toggle:{p['id']}")],
+        [tg.btn("🤖 توليد وصف تلقائي", callback_data=f"ai:desc:{p['id']}")],
         [tg.btn("🗑 حذف المنتج", callback_data=f"prod:del:{p['id']}"), tg.btn("⬅️ للمنتجات", callback_data="prod:list:0")],
     ]
     await tg.send_message(tg_id, text, tg.kb(rows))
@@ -371,7 +374,7 @@ async def prod_add_start(tg_id, shop):
         await tg.send_message(tg_id, f"وصلت الحد الأعلى للمنتجات ({lim}). ارقِ للباقة المتقدمة من «💳 الاشتراك» لإضافة المزيد.")
         return
     db.set_state(tg_id, "prod_name", {"shop_id": shop["id"]})
-    await tg.send_message(tg_id, "✍️ اكتب اسم المنتج:")
+    await tg.send_message(tg_id, "✍️ اكتب اسم المنتج، أو أرسل صورة له وأقترح لك الاسم والسعر والوصف تلقائياً 📸")
 
 
 async def prod_name_step(tg_id, text):
@@ -399,7 +402,8 @@ async def prod_price_step(tg_id, text):
         return
     data["price"] = price
     db.set_state(tg_id, "prod_desc", data)
-    await tg.send_message(tg_id, "📝 اكتب وصفاً قصيراً للمنتج (اختياري — أرسل «تخطي»):")
+    rows = [[tg.btn("🤖 اكتب الوصف تلقائياً", callback_data="ai:descnew"), tg.btn("⏭ تخطي الوصف", callback_data="ai:skipdesc")]]
+    await tg.send_message(tg_id, "📝 اكتب وصفاً قصيراً للمنتج، أو اختر «اكتب الوصف تلقائياً» (أو أرسل «تخطي»):", tg.kb(rows))
 
 
 async def prod_desc_step(tg_id, text):
@@ -850,6 +854,8 @@ async def tg_shop_home(tg_id, shop):
             rows.append(crow[i:i + 2])
     if cc:
         rows.append([tg.btn(f"🛒 السلة ({cc})", callback_data=f"s:cart:{code}")])
+    if ai.available():
+        rows.append([tg.btn("🤖 اسأل المساعد", callback_data=f"s:ask:{code}")])
     rows.append(_url_buttons(shop, p))
     markup = tg.kb(rows)
     logo = shop_logo_row(shop["id"])
@@ -1059,6 +1065,10 @@ async def handle_store_cb(cb, data):
     if not shop:
         await ack("المتجر غير موجود")
         return
+    if act != "ask":
+        stc = db.get_state(tg_id)
+        if stc and (stc["state"] or "") == "shop_ask":
+            db.clear_state(tg_id)
     if act == "home":
         await ack()
         await fresh()
@@ -1069,6 +1079,18 @@ async def handle_store_cb(cb, data):
         return
     sid = shop["id"]
     try:
+        if act == "ask":
+            if not ai.available():
+                await ack("المساعد غير متاح حالياً", alert=True)
+                return
+            db.set_state(tg_id, "shop_ask", {"shop_id": sid, "code": code})
+            await ack()
+            await fresh()
+            await tg.send_message(tg_id,
+                                  f"🤖 <b>مساعد {tg.esc(shop['name'])}</b>\n\n"
+                                  "اكتب سؤالك عن أي منتج: السعر، التوفر، أو أي استفسار ثاني.",
+                                  tg.kb([[tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}")]]))
+            return
         if act == "list":
             page = int(parts[3]) if len(parts) > 3 else 0
             await ack()
@@ -1376,35 +1398,4 @@ async def cust_text_step(tg_id, msg, field):
         except Exception:
             await tg.send_message(tg_id, "اكتب رقماً صحيحاً (مثال: 1000 أو 0):")
             return
-        if val < 0 or val > 10000000:
-            await tg.send_message(tg_id, "الرقم كبير جداً. اكتب مبلغاً معقولاً:")
-            return
-        val = int(val) if val == int(val) else round(val, 2)
-        save_meta(shop["id"], **{key: val})
-        db.clear_state(tg_id)
-        await tg.send_message(tg_id, "✅ تم الحفظ.")
-        await show_cust(tg_id, db.get_shop(shop["id"]))
-        return
-    if field == "wa":
-        if text in clear_words:
-            save_meta(shop["id"], whatsapp=None)
-            db.clear_state(tg_id)
-            await tg.send_message(tg_id, "✅ تم حذف رقم الواتساب.")
-            await show_cust(tg_id, db.get_shop(shop["id"]))
-            return
-        digits = "".join(ch for ch in text if ch.isdigit())
-        if digits.startswith("00"):
-            digits = digits[2:]
-        if digits.startswith("0"):
-            digits = digits[1:]
-        if digits.startswith("7") and len(digits) == 9:
-            digits = "967" + digits
-        if digits.startswith("9677") and len(digits) == 12:
-            pass
-        elif len(digits) < 10 or len(digits) > 15:
-            await tg.send_message(tg_id, "الرقم غير صحيح. اكتبه مثل 967773201030 أو 0773201030:")
-            return
-        save_meta(shop["id"], whatsapp=digits)
-        db.clear_state(tg_id)
-        await tg.send_message(tg_id, "✅ تم حفظ رقم الواتساب.")
-        await sh
+        if val 
