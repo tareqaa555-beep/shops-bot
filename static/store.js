@@ -104,6 +104,7 @@
     renderChips();
     renderProducts();
     renderCartBar();
+    paintTabs();
   }
 
   function renderChips() {
@@ -189,7 +190,12 @@
   }
 
   function paintTabs() {
-    document.querySelectorAll('#tabbar .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
+    const tabs = [...document.querySelectorAll('#tabbar .tab')];
+    let idx = tabs.findIndex(b => b.dataset.tab === state.tab);
+    if (idx < 0) idx = 0;
+    tabs.forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
+    const ind = $('navInd');
+    if (ind) ind.style.transform = 'translateX(' + (-idx * 100) + '%)';
   }
 
   function renderCats() {
