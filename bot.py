@@ -1398,4 +1398,925 @@ async def cust_text_step(tg_id, msg, field):
         except Exception:
             await tg.send_message(tg_id, "اكتب رقماً صحيحاً (مثال: 1000 أو 0):")
             return
-        if val 
+        if val < 0 or val > 10000000:
+            await tg.send_message(tg_id, "الرقم كبير جداً. اكتب مبلغاً معقولاً:")
+            return
+        val = int(val) if val == int(val) else round(val, 2)
+        save_meta(shop["id"], **{key: val})
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "✅ تم الحفظ.")
+        await show_cust(tg_id, db.get_shop(shop["id"]))
+        return
+    if field == "wa":
+        if text in clear_words:
+            save_meta(shop["id"], whatsapp=None)
+            db.clear_state(tg_id)
+            await tg.send_message(tg_id, "✅ تم حذف رقم الواتساب.")
+            await show_cust(tg_id, db.get_shop(shop["id"]))
+            return
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits.startswith("00"):
+            digits = digits[2:]
+        if digits.startswith("0"):
+            digits = digits[1:]
+        if digits.startswith("7") and len(digits) == 9:
+            digits = "967" + digits
+        if digits.startswith("9677") and len(digits) == 12:
+            pass
+        elif len(digits) < 10 or len(digits) > 15:
+            await tg.send_message(tg_id, "الرقم غير صحيح. اكتبه مثل 967773201030 أو 0773201030:")
+            return
+        save_meta(shop["id"], whatsapp=digits)
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "✅ تم حفظ رقم الواتساب.")
+        await show_cust(tg_id, db.get_shop(shop["id"]))
+        return
+    if text in clear_words:
+        save_meta(shop["id"], **{key: None})
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "✅ تم الحذف.")
+        await show_cust(tg_id, db.get_shop(shop["id"]))
+        return
+    val = text[:maxlen].strip()
+    if not val:
+        await tg.send_message(tg_id, prompt)
+        return
+    save_meta(shop["id"], **{key: val})
+    db.clear_state(tg_id)
+    await tg.send_message(tg_id, "✅ تم الحفظ. شوف متجرك 👇", tg.kb([[tg.btn("📱 فتح المتجر", url=store_url(shop))], [tg.btn("↩️ تخصيص المتجر", callback_data="cust:home")]]))
+    return
+
+
+# ---------------- AI assistant ----------------
+
+def report_numbers_text(st):
+    lines = [f"🧾 الطلبات: {st['orders']} (ملغية: {st['orders'] - st['valid_orders']}) — جديدة بانتظار المعالجة: {st['new_orders']}",
+             f"💰 الإيرادات: {fmt_price(st['revenue'])} ريال",
+             f"🧮 متوسط الطلب: {fmt_price(st['avg_order'])} ريال"]
+    if st["top"]:
+        top = "، ".join(f"{t['name']} ({t['qty']})" for t in st["top"])
+        lines.append(f"🏆 الأكثر مبيعاً: {top}")
+    if st["stagnant_count"]:
+        names = "، ".join(st["stagnant"][:5])
+        lines.append(f"🐌 بدون مبيعات ({st['stagnant_count']}): {names}")
+    lines.append(f"🛍 المنتجات النشطة: {st['products']}")
+    return "\n".join(lines)
+
+
+async def show_ai_menu(tg_id, shop, mid=None):
+    text = ("🤖 <b>مساعد الذكاء الاصطناعي</b>\n\n"
+            "أدوات تساعدك تدير متجرك:\n"
+            "📸 منتج بالصورة — أرسل صورة وأقترح الاسم والسعر والوصف\n"
+            "🔗 استيراد من رابط — أسماء وأسعار وصور من صفحة منتج أو متجر\n"
+            "📢 منشور إعلاني — جاهز للنشر على واتساب وفيسبوك\n"
+            "📊 التقرير الذكي — مبيعاتك وتوصيات\n\n"
+            "وتقدر تولد وصف أي منتج من صفحته، وتجاوب عملاءك عبر «🤖 اسأل المساعد» في متجرك.")
+    rows = [
+        [tg.btn("📸 منتج بالصورة", callback_data="ai:photo"), tg.btn("🔗 استيراد من رابط", callback_data="ai:import")],
+        [tg.btn("📢 منشور إعلاني", callback_data="ai:ad"), tg.btn("📊 التقرير الذكي", callback_data="ai:report")],
+        [tg.btn("🏠 الرئيسية", callback_data="menu:home")],
+    ]
+    if mid:
+        res = await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, text, tg.kb(rows))
+
+
+def _ai_missing():
+    return "🤖 مساعد الذكاء غير مفعّل حالياً، تواصل مع المشرف."
+
+
+async def ai_photo_start(tg_id, shop):
+    if not db.shop_open(shop):
+        await tg.send_message(tg_id, "⌛ متجرك متوقف أو اشتراكه منتهي. جدّد الاشتراك ثم أضف المنتجات.\n" + shop_plan_text(shop))
+        return
+    lim = db.product_limit(shop)
+    cnt = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s", (shop["id"],))["c"]
+    if lim and cnt >= lim:
+        await tg.send_message(tg_id, f"وصلت الحد الأعلى للمنتجات ({lim}). ارقِ للباقة المتقدمة من «💳 الاشتراك».")
+        return
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing())
+        return
+    db.set_state(tg_id, "ai_photo", {"shop_id": shop["id"]})
+    await tg.send_message(tg_id, "📸 أرسل صورة المنتج وأنا أقرأها وأقترح الاسم والسعر والوصف. خلي الصورة واضحة.")
+
+
+async def ai_desc_new(tg_id, shop):
+    st = db.get_state(tg_id)
+    if not st or (st["state"] or "") != "prod_desc":
+        await tg.send_message(tg_id, "انتهت الجلسة. أضف المنتج من جديد.")
+        return
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing() + "\nاكتب الوصف يدوياً أو أرسل «تخطي».")
+        return
+    data = dict(st["data"] or {})
+    await tg.send_message(tg_id, "⏳ جاري كتابة الوصف...")
+    cat = cfg.CATEGORIES.get(shop["category"], shop["category"])
+    desc = await ai.product_description(data.get("name", ""), shop["name"], cat, data.get("price"))
+    if not desc:
+        await tg.send_message(tg_id, "ما قدرت أولد وصف الحين. اكتبه يدوياً أو أرسل «تخطي».")
+        return
+    data["description"] = desc
+    db.set_state(tg_id, "prod_photo", data)
+    await tg.send_message(tg_id, f"📝 <b>الوصف:</b>\n{tg.esc(desc)}\n\n📷 أرسل صورة المنتج (أو أرسل «تخطي»):")
+
+
+async def ai_desc_existing(tg_id, shop, pid):
+    p = db.q1("SELECT * FROM products WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
+    if not p:
+        await tg.send_message(tg_id, "المنتج غير موجود.")
+        return
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing())
+        return
+    await tg.send_message(tg_id, "⏳ جاري كتابة الوصف...")
+    img = db.q1("SELECT mime, data FROM product_photos WHERE product_id=%s", (pid,))
+    cat = cfg.CATEGORIES.get(shop["category"], shop["category"])
+    desc = await ai.product_description(p["name"], shop["name"], cat, p["price"],
+                                        image=bytes(img["data"]) if img else None,
+                                        mime=(img["mime"] if img else "image/jpeg"))
+    if not desc:
+        await tg.send_message(tg_id, "ما قدرت أولد وصف الحين، جرب مرة ثانية.")
+        return
+    db.ex("UPDATE products SET description=%s WHERE id=%s", (desc, pid))
+    await tg.send_message(tg_id, f"✅ تم توليد الوصف:\n{tg.esc(desc)}")
+    await prod_view(tg_id, shop, pid)
+
+
+async def send_photo_confirm(tg_id, shop, d):
+    price_txt = (fmt_price(d.get("price")) + " ريال") if d.get("price") else "غير محدد"
+    text = ("📸 <b>مراجعة المنتج</b>\n\n"
+            f"🛍 الاسم: <b>{tg.esc(d.get('name'))}</b>\n"
+            f"💰 السعر: {price_txt}\n"
+            f"📝 الوصف: {tg.esc(d.get('description') or 'بدون')}\n\n"
+            "تأكد من البيانات ثم اضغط «حفظ المنتج»، أو عدّل أي حقل:")
+    rows = [[tg.btn("✅ حفظ المنتج", callback_data="ai:save")],
+            [tg.btn("✏️ تعديل الاسم", callback_data="ai:cname"), tg.btn("💰 تعديل السعر", callback_data="ai:cprice")],
+            [tg.btn("📝 تعديل الوصف", callback_data="ai:cdesc"), tg.btn("❌ إلغاء", callback_data="ai:cancel")]]
+    markup = tg.kb(rows)
+    if d.get("file_id"):
+        res = await tg.send_photo(tg_id, d["file_id"], caption=text, reply_markup=markup)
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, text, markup)
+
+
+async def ai_photo_step(tg_id, msg, shop):
+    file_id = msg["photo"][-1]["file_id"]
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing())
+        db.clear_state(tg_id)
+        return
+    await tg.send_message(tg_id, "⏳ جاري قراءة الصورة...")
+    raw, mime = await tg.download_file(file_id)
+    if not raw:
+        await tg.send_message(tg_id, "ما قدرت أنزل الصورة، جرب ترسلها مرة ثانية.")
+        return
+    cat = cfg.CATEGORIES.get(shop["category"], shop["category"])
+    res = await ai.read_product_image(raw, mime or "image/jpeg", shop["name"], cat)
+    if not res:
+        await tg.send_message(tg_id, "ما قدرت أقرأ المنتج من الصورة. جرب صورة أوضح، أو أضفه يدوياً من «➕ إضافة منتج».")
+        return
+    draft = {"shop_id": shop["id"], "name": res["name"], "price": res.get("price") or 0,
+             "description": res.get("description") or "", "file_id": file_id}
+    db.set_state(tg_id, "prod_confirm", draft)
+    await send_photo_confirm(tg_id, shop, draft)
+
+
+async def ai_draft_edit(tg_id, text, field):
+    st = db.get_state(tg_id)
+    if not st or not (st["state"] or "").startswith("ai_c"):
+        return
+    d = dict(st["data"] or {})
+    shop = db.get_shop(d.get("shop_id"))
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    t = text.strip()
+    if field == "cname":
+        if len(t) < 2:
+            await tg.send_message(tg_id, "الاسم قصير. اكتب الاسم:")
+            return
+        d["name"] = t[:80]
+    elif field == "cprice":
+        raw = t.replace(",", "").replace("ريال", "").strip()
+        try:
+            v = float(raw)
+            if v < 0:
+                raise ValueError
+        except Exception:
+            await tg.send_message(tg_id, "السعر لازم رقم. اكتبه مرة ثانية:")
+            return
+        d["price"] = v
+    elif field == "cdesc":
+        d["description"] = t[:400]
+    db.set_state(tg_id, "prod_confirm", d)
+    await send_photo_confirm(tg_id, shop, d)
+
+
+async def ai_save_draft(tg_id, shop):
+    st = db.get_state(tg_id)
+    d = (st["data"] if st else {}) or {}
+    if not st or (st["state"] or "") != "prod_confirm" or d.get("shop_id") != shop["id"] or not d.get("name"):
+        await tg.send_message(tg_id, "انتهت الجلسة، ابدأ من جديد.")
+        return
+    if not db.shop_open(shop):
+        await tg.send_message(tg_id, "⌛ متجرك متوقف أو اشتراكه منتهي. جدّد الاشتراك ثم أضف المنتجات.")
+        return
+    lim = db.product_limit(shop)
+    cnt = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s", (shop["id"],))["c"]
+    if lim and cnt >= lim:
+        await tg.send_message(tg_id, f"وصلت الحد الأعلى للمنتجات ({lim}). ارقِ للباقة المتقدمة من «💳 الاشتراك».")
+        return
+    p = db.ex("""INSERT INTO products(shop_id,name,price,description,photo_file_id,active)
+                VALUES(%s,%s,%s,%s,%s,TRUE) RETURNING *""",
+              (shop["id"], d["name"], float(d.get("price") or 0), d.get("description") or "", d.get("file_id") or ""))
+    if d.get("file_id"):
+        await logic.save_product_photo(p["id"], d["file_id"])
+    db.clear_state(tg_id)
+    await tg.send_message(tg_id, f"✅ تمت إضافة <b>{tg.esc(p['name'])}</b> إلى متجرك.")
+    await complete_product_step(tg_id, shop)
+
+
+async def ai_import_start(tg_id, shop):
+    if not db.shop_open(shop):
+        await tg.send_message(tg_id, "⌛ متجرك متوقف أو اشتراكه منتهي. جدّد الاشتراك ثم أضف المنتجات.\n" + shop_plan_text(shop))
+        return
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing())
+        return
+    db.set_state(tg_id, "ai_import_url", {"shop_id": shop["id"]})
+    await tg.send_message(tg_id,
+                          "🔗 أرسل رابط المنتج أو صفحة المتجر (مثل https://...)\n\n"
+                          "أقرأ الصفحة وأطلع لك الأسماء والأسعار والصور، وأعرضها عليك للموافقة قبل الإضافة.\n"
+                          "ملاحظة: روابط فيسبوك وواتساب ما تنفتح.")
+
+
+async def ai_import_fetch(tg_id, text, data):
+    shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    url = text.strip().split()[0] if text.strip() else ""
+    if not re.match(r"^https?://", url, re.I):
+        if "." in url and " " not in url:
+            url = "https://" + url
+        else:
+            await tg.send_message(tg_id, "أرسل رابطاً صحيحاً يبدأ بـ https://")
+            return
+    await tg.send_message(tg_id, "⏳ جاري قراءة الرابط واستخراج المنتجات...")
+    items, err = await logic.import_from_url(url)
+    if err or not items:
+        await tg.send_message(tg_id, "❌ " + (err or "ما قدرت أطلع منتجات من الرابط.") + "\n\nأرسل رابطاً آخر، أو اضغط /menu للرجوع.")
+        return
+    candidates = items[:12]
+    db.set_state(tg_id, "import_confirm", {"shop_id": shop["id"], "items": candidates})
+    lines = [f"🔗 <b>لقيت {len(candidates)} منتج من الرابط:</b>", ""]
+    for i, it in enumerate(candidates, 1):
+        pr = f"{fmt_price(it['price'])} ريال" if it.get("price") else "بدون سعر"
+        lines.append(f"{i}. {tg.esc(it['name'])} — {pr}" + (" 📷" if it.get("image") else ""))
+    lines.append("\nاضغط «إضافة الكل لمتجري» للموافقة:")
+    rows = [[tg.btn(f"✅ إضافة الكل ({len(candidates)})", callback_data="imp:ok")],
+            [tg.btn("❌ إلغاء", callback_data="imp:cancel")]]
+    await tg.send_message(tg_id, "\n".join(lines)[:4000], tg.kb(rows))
+
+
+async def ai_import_save(tg_id, shop):
+    st = db.get_state(tg_id)
+    d = (st["data"] if st else {}) or {}
+    if not st or (st["state"] or "") != "import_confirm" or d.get("shop_id") != shop["id"]:
+        await tg.send_message(tg_id, "انتهت الجلسة، ابدأ من جديد.")
+        return
+    if not db.shop_open(shop):
+        await tg.send_message(tg_id, "⌛ متجرك متوقف أو اشتراكه منتهي. جدّد الاشتراك ثم أضف المنتجات.")
+        return
+    lim = db.product_limit(shop)
+    cnt = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s", (shop["id"],))["c"]
+    items = d.get("items") or []
+    await tg.send_message(tg_id, "⏳ جاري إضافة المنتجات...")
+    added, skipped = 0, 0
+    for it in items:
+        if lim and cnt + added >= lim:
+            skipped += 1
+            continue
+        try:
+            p = db.ex("""INSERT INTO products(shop_id,name,price,description,photo_file_id,active)
+                        VALUES(%s,%s,%s,%s,'',TRUE) RETURNING *""",
+                      (shop["id"], str(it.get("name"))[:80], float(it.get("price") or 0),
+                       str(it.get("description") or "")[:400]))
+        except Exception:
+            log.exception("import insert failed")
+            skipped += 1
+            continue
+        img = it.get("image")
+        if img:
+            raw, mime = await logic.fetch_image(img)
+            if raw:
+                await logic.save_product_photo_bytes(p["id"], raw, mime or "image/jpeg")
+        added += 1
+    db.clear_state(tg_id)
+    msg = f"✅ أضفت <b>{added}</b> منتج إلى متجرك."
+    if skipped:
+        msg += f"\n⚠️ تخطيت {skipped} (حد الباقة أو خطأ في الإضافة)."
+    await tg.send_message(tg_id, msg, tg.kb([[tg.btn("🛍 منتجاتي", callback_data="prod:list:0")],
+                                             [tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+
+
+async def show_ad_menu(tg_id, shop, mid=None):
+    prods = active_products(shop["id"])[:12]
+    rows = [[tg.btn(p["name"], callback_data=f"ai:adprod:{p['id']}")] for p in prods]
+    rows.append([tg.btn("🎯 عرض عام / نص من عندك", callback_data="ai:adcustom")])
+    rows.append([tg.btn("🏠 الرئيسية", callback_data="menu:home")])
+    text = "📢 <b>منشور إعلاني</b>\n\nاختر منتجاً لأكتب لك منشوراً جاهزاً للنشر على واتساب وفيسبوك وتلغرام:"
+    if mid:
+        res = await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, text, tg.kb(rows))
+
+
+async def send_ad_post(tg_id, shop, txt):
+    share_url = f"https://t.me/share/url?url={quote(store_url(shop), safe='')}&text={quote(txt, safe='')}"
+    await tg.send_message(tg_id, f"📢 <b>منشورك جاهز:</b>\n\n{tg.esc(txt)}",
+                          tg.kb([[tg.btn("📤 مشاركة المنشور", url=share_url)],
+                                 [tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+
+
+async def ai_ad_for_product(tg_id, shop, pid):
+    p = db.q1("SELECT * FROM products WHERE id=%s AND shop_id=%s AND active", (pid, shop["id"]))
+    if not p:
+        return
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing())
+        return
+    await tg.send_message(tg_id, "⏳ جاري كتابة المنشور...")
+    txt = await ai.ad_post(shop, product={"name": p["name"], "price": p["price"], "description": p["description"]})
+    if not txt:
+        await tg.send_message(tg_id, "ما قدرت أكتب المنشور الحين، جرب مرة ثانية.")
+        return
+    await send_ad_post(tg_id, shop, txt)
+
+
+async def ai_ad_custom(tg_id, shop, text):
+    db.clear_state(tg_id)
+    if not ai.available():
+        await tg.send_message(tg_id, _ai_missing())
+        return
+    await tg.send_message(tg_id, "⏳ جاري كتابة المنشور...")
+    txt = await ai.ad_post(shop, offer_text=text[:500])
+    if not txt:
+        await tg.send_message(tg_id, "ما قدرت أكتب المنشور الحين، جرب مرة ثانية.")
+        return
+    await send_ad_post(tg_id, shop, txt)
+
+
+async def ai_send_report(tg_id, shop, days=30):
+    st = logic.shop_report_stats(shop, days)
+    nums = report_numbers_text(st)
+    txt = None
+    if ai.available():
+        await tg.send_message(tg_id, "⏳ جاري تحليل أرقام متجرك...")
+        txt = await ai.report_summary(shop["name"], f"آخر {days} يوماً\n" + nums)
+    head = f"📊 <b>التقرير الذكي — {tg.esc(shop['name'])}</b>\nآخر {days} يوماً\n\n{tg.esc(nums)}"
+    if txt:
+        body = f"\n\n🤖 <b>التحليل والتوصيات:</b>\n{tg.esc(txt)}"
+    elif ai.available():
+        body = ""
+    else:
+        body = "\n\n(مساعد الذكاء غير مفعّل حالياً — هذي الأرقام فقط)"
+    await tg.send_message(tg_id, head + body, tg.kb([[tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+
+
+async def send_weekly_reports():
+    out = {"sent": 0}
+    if not ai.available():
+        return out
+    today = now_utc().astimezone(ADEN).strftime("%Y-%m-%d")
+    shops = db.q("SELECT * FROM shops WHERE status IN ('trial','active')")
+    for s in shops:
+        if not s.get("owner_tg"):
+            continue
+        meta = dict(s.get("meta") or {})
+        if meta.get("last_report") == today:
+            continue
+        cnt = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s", (s["id"],))["c"]
+        if not cnt:
+            meta["last_report"] = today
+            db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), s["id"]))
+            continue
+        try:
+            st = logic.shop_report_stats(s, 7)
+            nums = report_numbers_text(st)
+            txt = await ai.report_summary(s["name"], "آخر 7 أيام\n" + nums)
+            head = f"📊 <b>التقرير الأسبوعي الذكي — {tg.esc(s['name'])}</b>\n\n{tg.esc(nums)}"
+            body = f"\n\n🤖 <b>التحليل والتوصيات:</b>\n{tg.esc(txt)}" if txt else ""
+            await tg.send_message(s["owner_tg"], head + body,
+                                  tg.kb([[tg.btn("📊 تقرير 30 يوم", callback_data="ai:report")],
+                                         [tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+            meta["last_report"] = today
+            db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), s["id"]))
+            out["sent"] += 1
+        except Exception:
+            log.exception("weekly report failed for shop %s", s["id"])
+    return out
+
+
+async def shop_ask_answer(tg_id, text, data):
+    shop = db.get_shop(data.get("shop_id"))
+    code = data.get("code") or (shop["code"] if shop else "")
+    if not shop or not db.shop_open(shop):
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "المتجر غير متاح حالياً.", tg.kb([[tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}")]]))
+        return
+    if not ai.available():
+        await tg.send_message(tg_id, "المساعد غير متاح حالياً.")
+        return
+    prods = active_products(shop["id"])
+    ans = await ai.answer_customer(shop, prods, text[:300])
+    if not ans:
+        await tg.send_message(tg_id, "ما قدرت أجاوب الحين، جرب مرة ثانية أو تواصل مع المحل مباشرة.")
+        return
+    cart = get_cart(tg_id, shop["id"])
+    cc = sum(cart.values())
+    rows = [[tg.btn("🛍 تصفح المنتجات", callback_data=f"s:list:{code}:0")]]
+    if cc:
+        rows.append([tg.btn(f"🛒 السلة ({cc})", callback_data=f"s:cart:{code}")])
+    rows.append([tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}")])
+    await tg.send_message(tg_id, "🤖 " + tg.esc(ans), tg.kb(rows))
+
+
+# ---------------- admin ----------------
+
+async def admin_home(tg_id):
+    if tg_id != cfg.ADMIN_TG:
+        await tg.send_message(tg_id, "هذا الأمر للمشرف فقط.")
+        return
+    shops_n = db.q1("SELECT COUNT(*) AS c FROM shops")["c"]
+    active_n = db.q1("SELECT COUNT(*) AS c FROM shops WHERE status='active'")["c"]
+    trial_n = db.q1("SELECT COUNT(*) AS c FROM shops WHERE status='trial'")["c"]
+    orders_today = db.q1("SELECT COUNT(*) AS c FROM orders WHERE created_at::date = (now() AT TIME ZONE 'Asia/Riyadh')::date")["c"]
+    pays = db.q("SELECT * FROM payments WHERE status='pending' ORDER BY id DESC LIMIT 10")
+    refs_n = db.q1("SELECT COUNT(*) AS c FROM referrals")["c"]
+    pts_sum = db.q1("SELECT COALESCE(SUM(bonus),0) AS s FROM referrals")["s"]
+    text = (f"👑 <b>لوحة المشرف</b>\n\n"
+            f"المتاجر: {shops_n} — فعّال: {active_n} — تجربة: {trial_n}\n"
+            f"طلبات اليوم: {orders_today}\n"
+            f"طلبات دفع معلقة: {len(pays)}\n"
+            f"إحالات ناجحة: {refs_n} — نقاط موزعة: {int(pts_sum or 0)}\n\n"
+            f"لوحة الويب: {cfg.APP_BASE}/admin")
+    rows = []
+    for p in pays:
+        s = db.get_shop(p["shop_id"])
+        rows.append([tg.btn(f"💳 {s['name'] if s else '?'} — {fmt_price(p['amount'])} ريال ({p['ref']})", callback_data=f"pay:info:{p['id']}")])
+        rows.append([tg.btn("✅ تأكيد", callback_data=f"pay:ok:{p['id']}"), tg.btn("❌ رفض", callback_data=f"pay:no:{p['id']}")])
+    await tg.send_message(tg_id, text, tg.kb(rows) if rows else None)
+
+
+# ---------------- update router ----------------
+
+async def handle_update(upd):
+    try:
+        if "message" in upd:
+            await handle_message(upd["message"])
+        elif "callback_query" in upd:
+            await handle_callback(upd["callback_query"])
+    except Exception:
+        log.exception("handle_update failed")
+
+
+async def handle_message(msg):
+    chat = msg.get("chat") or {}
+    if chat.get("type") != "private":
+        return
+    tg_id = msg["from"]["id"]
+    text = (msg.get("text") or "").strip()
+    st = db.get_state(tg_id)
+    state = (st["state"] if st else "") or ""
+    data = (st["data"] if st else {}) or {}
+
+    if text in ("/start",) or text.startswith("/start "):
+        await handle_start(msg)
+        return
+    if text in ("/menu",):
+        shop = db.get_shop_by_owner(tg_id)
+        if shop:
+            await send_dashboard(tg_id, shop)
+        else:
+            await show_welcome(tg_id)
+        return
+    if text in ("/help",):
+        await tg.send_message(tg_id, cmd_help())
+        return
+    if text in ("/admin",):
+        await admin_home(tg_id)
+        return
+    if text in ("/id",):
+        await tg.send_message(tg_id, f"معرّفك: <code>{tg_id}</code>")
+        return
+
+    if state in ("buy_name", "buy_phone", "buy_address", "buy_note") and text:
+        await buy_step(tg_id, msg, state[4:])
+        return
+
+    shop = db.get_shop_by_owner(tg_id)
+
+    if state == "shop_ask" and text:
+        await shop_ask_answer(tg_id, text, data)
+        return
+    if state in ("ai_cname", "ai_cprice", "ai_cdesc") and text:
+        await ai_draft_edit(tg_id, text, state[3:])
+        return
+    if state == "ai_import_url" and text:
+        await ai_import_fetch(tg_id, text, data)
+        return
+    if state == "ai_ad_text" and text:
+        shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+        if shop:
+            await ai_ad_custom(tg_id, shop, text)
+        else:
+            db.clear_state(tg_id)
+        return
+    if state == "prod_name" and msg.get("photo"):
+        shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+        if shop:
+            await ai_photo_step(tg_id, msg, shop)
+        else:
+            db.clear_state(tg_id)
+        return
+    if state == "ai_photo":
+        if msg.get("photo"):
+            shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+            if shop and db.shop_open(shop):
+                await ai_photo_step(tg_id, msg, shop)
+            else:
+                db.clear_state(tg_id)
+                await tg.send_message(tg_id, "المتجر غير مفتوح حالياً.")
+        elif text:
+            await tg.send_message(tg_id, "📸 أرسل صورة المنتج، أو اضغط /menu للرجوع.")
+        return
+    if state == "reg_name" and text:
+        if len(text) < 2:
+            await tg.send_message(tg_id, "اكتب اسم متجرك:")
+            return
+        data["name"] = text[:80]
+        data["owner_name"] = ((msg.get("from") or {}).get("first_name") or "")
+        db.set_state(tg_id, "reg_cat", data)
+        await tg.send_message(tg_id, "🏷 اختر نوع نشاط متجرك:", category_kb())
+        return
+    if state == "reg_phone":
+        await reg_phone(tg_id, msg)
+        return
+    if state == "reg_city_text" and text:
+        data["city"] = text[:40]
+        await create_shop_from_state(tg_id, data, msg.get("from"))
+        return
+    if state == "prod_name" and text:
+        await prod_name_step(tg_id, text)
+        return
+    if state == "prod_price" and text:
+        await prod_price_step(tg_id, text)
+        return
+    if state == "prod_desc" and text:
+        await prod_desc_step(tg_id, text)
+        return
+    if state == "prod_photo":
+        await prod_photo_step(tg_id, msg)
+        return
+    if state == "prod_ename" and text:
+        await prod_edit_name_step(tg_id, text)
+        return
+    if state == "prod_eprice" and text:
+        await prod_edit_price_step(tg_id, text)
+        return
+    if state == "prod_ephoto":
+        await prod_edit_photo_step(tg_id, msg)
+        return
+    if state.startswith("cust_"):
+        if shop:
+            await cust_text_step(tg_id, msg, state[5:])
+        else:
+            db.clear_state(tg_id)
+        return
+    if state == "pay_ref" and text:
+        if shop:
+            await pay_ref_step(tg_id, shop, text)
+        else:
+            db.clear_state(tg_id)
+        return
+    if state.startswith("set_") and text:
+        await settings_text_step(tg_id, text, state[4:])
+        return
+
+    # no active state: gentle prompt
+    if shop:
+        if text:
+            await tg.send_message(tg_id, "استخدم الأزرار من القائمة 👇")
+            await send_dashboard(tg_id, shop)
+    else:
+        await show_welcome(tg_id)
+
+
+async def handle_callback(cb):
+    tg_id = cb["from"]["id"]
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    mid = msg.get("message_id")
+    shop = db.get_shop_by_owner(tg_id)
+
+    async def ack(t=""):
+        await tg.answer_cb(cb["id"], t)
+
+    try:
+        if data == "reg:start":
+            await ack()
+            await reg_start(tg_id)
+            return
+        if data.startswith("cat:"):
+            await ack()
+            await reg_cat(tg_id, data.split(":")[1])
+            return
+        if data.startswith("city:"):
+            await ack()
+            await reg_city(tg_id, data.split(":")[1])
+            return
+        if data == "menu:home":
+            await ack()
+            if shop:
+                await send_dashboard(tg_id, shop, mid)
+            else:
+                await show_welcome(tg_id)
+            return
+        if data.startswith("pay:ok:") or data.startswith("pay:no:"):
+            await decide_payment(cb, data.startswith("pay:ok:"))
+            return
+        if data.startswith("pay:info:"):
+            await ack()
+            return
+        if data == "admin:home":
+            await ack()
+            await admin_home(tg_id)
+            return
+        if tg_id == cfg.ADMIN_TG and data.startswith("adm:"):
+            await ack()
+            await admin_home(tg_id)
+            return
+        if data.startswith("s:"):
+            await handle_store_cb(cb, data)
+            return
+        if not shop:
+            await ack("أنشئ متجرك أولاً")
+            return
+        if data == "ai:menu":
+            await ack()
+            await show_ai_menu(tg_id, shop, mid)
+            return
+        if data == "ai:photo":
+            await ack()
+            await ai_photo_start(tg_id, shop)
+            return
+        if data == "ai:import":
+            await ack()
+            await ai_import_start(tg_id, shop)
+            return
+        if data == "ai:ad":
+            await ack()
+            await show_ad_menu(tg_id, shop, mid)
+            return
+        if data.startswith("ai:adprod:"):
+            await ack()
+            await ai_ad_for_product(tg_id, shop, int(data.split(":")[2]))
+            return
+        if data == "ai:adcustom":
+            await ack()
+            db.set_state(tg_id, "ai_ad_text", {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, "✍️ اكتب تفاصيل العرض أو المنتج الذي تبي منشوراً عنه (مثل: خصم 20% على الشنط لمدة يومين):")
+            return
+        if data == "ai:report":
+            await ack()
+            await ai_send_report(tg_id, shop)
+            return
+        if data == "ai:descnew":
+            await ack()
+            await ai_desc_new(tg_id, shop)
+            return
+        if data == "ai:skipdesc":
+            await ack()
+            st_ = db.get_state(tg_id)
+            if st_ and (st_["state"] or "") == "prod_desc":
+                await prod_desc_step(tg_id, "تخطي")
+            return
+        if data.startswith("ai:desc:"):
+            await ack()
+            await ai_desc_existing(tg_id, shop, int(data.split(":")[2]))
+            return
+        if data == "ai:save":
+            await ack()
+            await ai_save_draft(tg_id, shop)
+            return
+        if data in ("ai:cname", "ai:cprice", "ai:cdesc"):
+            await ack()
+            field = data.split(":")[1]
+            st_ = db.get_state(tg_id)
+            if not st_ or (st_["state"] or "") != "prod_confirm":
+                await tg.send_message(tg_id, "انتهت الجلسة، ابدأ من جديد.")
+                return
+            db.set_state(tg_id, "ai_" + field, dict(st_["data"] or {}))
+            pr = {"cname": "✍️ اكتب الاسم الجديد للمنتج:",
+                  "cprice": "💰 اكتب السعر الجديد بالريال (أرقام فقط):",
+                  "cdesc": "📝 اكتب الوصف الجديد:"}[field]
+            await tg.send_message(tg_id, pr)
+            return
+        if data == "ai:cancel":
+            await ack()
+            db.clear_state(tg_id)
+            await send_dashboard(tg_id, shop, mid)
+            return
+        if data == "imp:ok":
+            await ack()
+            await ai_import_save(tg_id, shop)
+            return
+        if data == "imp:cancel":
+            await ack()
+            db.clear_state(tg_id)
+            await send_dashboard(tg_id, shop, mid)
+            return
+        if data.startswith("prod:list"):
+            await ack()
+            page = int(data.split(":")[2]) if len(data.split(":")) > 2 else 0
+            await products_list(tg_id, shop, page)
+            return
+        if data == "prod:add":
+            await ack()
+            await prod_add_start(tg_id, shop)
+            return
+        if data.startswith("prod:view:"):
+            await ack()
+            await prod_view(tg_id, shop, int(data.split(":")[2]))
+            return
+        if data.startswith("prod:ename:"):
+            await ack()
+            pid = int(data.split(":")[2])
+            db.set_state(tg_id, "prod_ename", {"pid": pid, "shop_id": shop["id"]})
+            await tg.send_message(tg_id, "✍️ اكتب الاسم الجديد للمنتج:")
+            return
+        if data.startswith("prod:eprice:"):
+            await ack()
+            pid = int(data.split(":")[2])
+            db.set_state(tg_id, "prod_eprice", {"pid": pid, "shop_id": shop["id"]})
+            await tg.send_message(tg_id, "💰 اكتب السعر الجديد بالريال:")
+            return
+        if data.startswith("prod:ephoto:"):
+            await ack()
+            pid = int(data.split(":")[2])
+            db.set_state(tg_id, "prod_ephoto", {"pid": pid, "shop_id": shop["id"]})
+            await tg.send_message(tg_id, "📷 أرسل الصورة الجديدة (أو «تخطي» لحذفها):")
+            return
+        if data.startswith("prod:toggle:"):
+            await ack()
+            pid = int(data.split(":")[2])
+            db.ex("UPDATE products SET active = NOT active WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
+            await prod_view(tg_id, shop, pid)
+            return
+        if data.startswith("prod:del:"):
+            await ack()
+            pid = int(data.split(":")[2])
+            db.ex("DELETE FROM products WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
+            await tg.send_message(tg_id, "🗑 تم حذف المنتج.")
+            await products_list(tg_id, shop, 0)
+            return
+        if data.startswith("orders:list"):
+            await ack()
+            page = int(data.split(":")[2]) if len(data.split(":")) > 2 else 0
+            await orders_list(tg_id, shop, page)
+            return
+        if data.startswith("order:view:"):
+            await ack()
+            oid = int(data.split(":")[2])
+            o = db.q1("SELECT * FROM orders WHERE id=%s AND shop_id=%s", (oid, shop["id"]))
+            if o:
+                await tg.send_message(tg_id, order_text(o), order_buttons(o))
+            return
+        if data.startswith("order:st:"):
+            await ack()
+            parts = data.split(":")
+            oid, new_st = int(parts[2]), parts[3]
+            if new_st not in cfg.ORDER_STATUS:
+                return
+            o = db.q1("SELECT * FROM orders WHERE id=%s AND shop_id=%s", (oid, shop["id"]))
+            if not o:
+                return
+            logj = list(o["log"] or [])
+            logj.append({"status": new_st, "at": now_utc().isoformat()})
+            db.ex("UPDATE orders SET status=%s, log=%s::jsonb, updated_at=now() WHERE id=%s", (new_st, __import__("json").dumps(logj, ensure_ascii=False), oid))
+            o = db.q1("SELECT * FROM orders WHERE id=%s", (oid,))
+            await tg.edit_message(tg_id, mid, order_text(o), order_buttons(o))
+            return
+        if data == "link":
+            await ack()
+            await send_link_card(tg_id, shop)
+            return
+        if data == "ref:home":
+            await ack()
+            await show_referral(tg_id, shop, mid)
+            return
+        if data == "sub":
+            await ack()
+            await show_sub(tg_id, shop)
+            return
+        if data.startswith("sub:plan:"):
+            await ack()
+            await sub_plan(tg_id, shop, data.split(":")[2])
+            return
+        if data == "settings":
+            await ack()
+            await show_settings(tg_id, shop)
+            return
+        if data in ("set:name", "set:phone", "set:city"):
+            await ack()
+            field = data.split(":")[1]
+            db.set_state(tg_id, f"set_{field}", {"shop_id": shop["id"]})
+            prompt = {"name": "✍️ اكتب اسم المتجر الجديد:", "phone": "📞 اكتب رقم الهاتف الجديد:", "city": "📍 اكتب المدينة الجديدة:"}[field]
+            await tg.send_message(tg_id, prompt)
+            return
+        if data == "set:toggle":
+            await ack()
+            await settings_toggle(tg_id, shop)
+            return
+        if data == "cust:home":
+            await ack()
+            await show_cust(tg_id, shop, mid)
+            return
+        if data == "cust:themes":
+            await ack()
+            text, markup = cust_themes_screen(shop)
+            await tg.edit_message(tg_id, mid, text, markup)
+            return
+        if data.startswith("cust:theme:"):
+            key = data.split(":")[2]
+            if key not in cfg.THEMES:
+                await ack("غير متوفر")
+                return
+            save_meta(shop["id"], theme=key, primary=None, accent=None)
+            await ack("تم تغيير اللون")
+            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            return
+        if data == "cust:custom":
+            await ack()
+            text = ("✏️ <b>ألوان مخصصة</b>\n\n"
+                    "الأساسي: لون العناوين والأزرار.\n"
+                    "الثانوي: لون التمييز (السلة، الشارات، زر الطلب).\n\n"
+                    "اختر أي لون تبي تغييره واكتب كوده مثل #0f766e")
+            rows = [[tg.btn("🎨 اللون الأساسي", callback_data="cust:cprimary"), tg.btn("✨ اللون الثانوي", callback_data="cust:caccent")],
+                    [tg.btn("↩️ رجوع", callback_data="cust:themes")]]
+            await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+            return
+        if data in ("cust:cprimary", "cust:caccent"):
+            await ack()
+            field = "primary" if data == "cust:cprimary" else "accent"
+            db.set_state(tg_id, "cust_" + field, {"shop_id": shop["id"]})
+            label = "الأساسي" if field == "primary" else "الثانوي"
+            cur = logic.shop_prefs(shop)["theme"][field]
+            await tg.send_message(tg_id, f"🎨 اكتب كود اللون {label} بصيغة #RRGGBB (مثال: #0f766e)، أو أرسل «افتراضي» للرجوع.\nاللون الحالي: {cur}")
+            return
+        if data == "cust:logo":
+            await ack()
+            db.set_state(tg_id, "cust_logo", {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, "🖼 أرسل صورة شعار متجرك (يفضل مربعة وخلفيتها واضحة). تظهر بجانب اسم متجرك في الصفحة.\nأو أرسل «حذف» لإزالة الشعار الحالي:")
+            return
+        if data == "cust:logodel":
+            await ack()
+            logic.delete_shop_logo(shop["id"])
+            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            return
+        if data in ("cust:tagline", "cust:announce", "cust:hours", "cust:wa", "cust:fee", "cust:min", "cust:paynote"):
+            await ack()
+            field = data.split(":")[1]
+            db.set_state(tg_id, "cust_" + field, {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, CUST_PROMPTS[field][0])
+            return
+        if data.startswith("cust:tg:"):
+            key = data.split(":")[2]
+            if key in ("show_search", "show_categories", "show_call"):
+                meta = dict(shop.get("meta") or {})
+                cur = meta.get(key, True) is not False
+                save_meta(shop["id"], **{key: not cur})
+                await ack("تم")
+                await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            else:
+                await ack()
+            return
+        if data == "cust:reset":
+            await ack()
+            save_meta(shop["id"], **{k: None for k in cfg.CUSTOM_KEYS})
+            logic.delete_shop_logo(shop["id"])
+            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            return
+        await ack()
+    except Exception:
+        log.exception("callback failed: %s", data)
+        try:
+            await ack("صار خطأ، جرب مرة ثانية")
+        except Exception:
+            pass
