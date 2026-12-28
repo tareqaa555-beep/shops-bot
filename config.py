@@ -62,6 +62,8 @@ SHOP_STATUS = {
     "paused": "موقوف مؤقتاً",
 }
 
+REFERRAL_BONUS = 50
+
 THEMES = {
     "royal": {"name": "ملكي — كحلي وذهبي", "primary": "#0f1b2d", "accent": "#c8962e", "bg": "#f5f6f8"},
     "emerald": {"name": "زمردي — أخضر وذهبي", "primary": "#0f3d2e", "accent": "#c9a227", "bg": "#f4f7f5"},
