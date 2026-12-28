@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/store.css?v=3">
+<link rel="stylesheet" href="/static/store.css?v=4">
 </head>
 <body>
 <div id="announce" class="announce hidden"></div>
@@ -94,8 +94,51 @@
     <button class="btn ghost wide" id="backShop">طلب جديد</button>
   </section>
 
+  <button id="aiFab" class="ai-fab hidden" type="button">🤖 اسأل المساعد</button>
+  <section id="aiSheet" class="sheet hidden">
+    <div class="grab"></div>
+    <div class="sheet-head"><h3>🤖 مساعد المتجر</h3><button class="x" id="aiClose">✕</button></div>
+    <div id="aiLog" class="ai-log"><div class="ai-msg bot">أهلاً! اسألني عن أي منتج: السعر، التوفر، أو أي شي تبحث عنه.</div></div>
+    <form id="aiForm" class="ai-form">
+      <input id="aiQ" placeholder="مثال: عندكم عسل؟ بكم؟" autocomplete="off">
+      <button type="submit" class="btn primary">إرسال</button>
+    </form>
+  </section>
+
   <footer class="foot">تصميم وتطوير <a href="tel:773201030">Creative Media</a></footer>
 </div>
 <script src="/static/store.js?v=3"></script>
+<script>
+(function(){
+  var code = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+  var $ = function(id){ return document.getElementById(id); };
+  var fab = $('aiFab'), sheet = $('aiSheet'), log = $('aiLog'), form = $('aiForm'), q = $('aiQ');
+  if (!fab) return;
+  var busy = false;
+  fetch('/api/shop/' + encodeURIComponent(code)).then(function(r){ return r.json(); }).then(function(j){
+    if (j && j.shop && j.shop.open) fab.classList.remove('hidden');
+  }).catch(function(){});
+  function close(){ sheet.classList.add('hidden'); fab.classList.remove('hidden'); }
+  fab.onclick = function(){ sheet.classList.remove('hidden'); fab.classList.add('hidden'); q.focus(); };
+  $('aiClose').onclick = close;
+  function add(cls, text){
+    var d = document.createElement('div'); d.className = 'ai-msg ' + cls; d.textContent = text;
+    log.appendChild(d); log.scrollTop = log.scrollHeight; return d;
+  }
+  form.onsubmit = async function(e){
+    e.preventDefault();
+    var text = q.value.trim(); if (!text || busy) return;
+    q.value = ''; add('user', text);
+    busy = true;
+    var wait = add('bot', '...');
+    try {
+      var r = await fetch('/api/shop/' + encodeURIComponent(code) + '/ask', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({q: text}) });
+      var j = await r.json().catch(function(){ return {}; });
+      wait.textContent = j.answer || j.error || 'ما قدرت أجاوب الحين، جرب مرة ثانية.';
+    } catch (err) { wait.textContent = 'ما قدرت أجاوب الحين، جرب مرة ثانية.'; }
+    busy = false;
+  };
+})();
+</script>
 </body>
 </html>
