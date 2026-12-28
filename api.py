@@ -7,6 +7,7 @@ import qrcode
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
+import ai
 import bot
 import config as cfg
 import db
@@ -118,6 +119,26 @@ async def qr_png(code: str):
     img.save(buf, format="PNG")
     return Response(content=buf.getvalue(), media_type="image/png",
                     headers={"Cache-Control": "public, max-age=3600"})
+
+
+@router.post("/api/shop/{code}/ask")
+async def api_ask(code: str, request: Request):
+    shop = db.get_shop_by_code(code)
+    if not shop or not db.shop_open(shop):
+        return JSONResponse({"error": "المتجر غير متاح حالياً"}, status_code=404)
+    if not ai.available():
+        return {"answer": "مساعد المتجر غير متاح حالياً، تواصل مع المحل مباشرة."}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    q = str((body or {}).get("q") or "").strip()[:300]
+    if len(q) < 2:
+        return JSONResponse({"error": "اكتب سؤالك"}, status_code=400)
+    prods = [{"name": p["name"], "price": float(p["price"] or 0), "description": p["description"] or ""}
+             for p in db.q("SELECT name, price, description FROM products WHERE shop_id=%s AND active ORDER BY sort, id", (shop["id"],))]
+    ans = await ai.answer_customer(shop, prods, q)
+    return {"answer": ans or "ما قدرت أجاوب الحين، جرب مرة ثانية."}
 
 
 @router.get("/cron")
