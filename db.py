@@ -98,6 +98,16 @@ CREATE TABLE IF NOT EXISTS bot_state (
   data JSONB DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ DEFAULT now()
 );
+ALTER TABLE shops ADD COLUMN IF NOT EXISTS points INT DEFAULT 0;
+ALTER TABLE shops ADD COLUMN IF NOT EXISTS referred_by BIGINT;
+CREATE TABLE IF NOT EXISTS referrals (
+  id BIGSERIAL PRIMARY KEY,
+  referrer_shop BIGINT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  referred_shop BIGINT UNIQUE NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+  bonus INT DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_shop);
 """
 
 
