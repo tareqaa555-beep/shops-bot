@@ -42,6 +42,8 @@ async def api_shop(code: str):
     shop = db.get_shop_by_code(code)
     if not shop:
         return JSONResponse({"error": "المتجر غير موجود"}, status_code=404)
+    if db.shop_open(shop):
+        logic.track_visit(shop["id"])
     return {"shop": logic.shop_public(shop)}
 
 
@@ -64,6 +66,56 @@ async def api_order(code: str, request: Request):
     return {"ok": True, "code": order["code"], "total": float(order["total"]), "status": order["status"]}
 
 
+@router.post("/api/shop/{code}/coupon")
+async def api_coupon(code: str, request: Request):
+    shop = db.get_shop_by_code(code)
+    if not shop or not db.shop_open(shop):
+        return JSONResponse({"error": "المتجر غير متاح حالياً"}, status_code=404)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    cop_code = str((body or {}).get("coupon") or "").strip()[:32]
+    subtotal = 0.0
+    for it in (body or {}).get("items") or []:
+        try:
+            pid, qty = int(it.get("id")), max(1, min(99, int(it.get("qty", 1))))
+        except Exception:
+            continue
+        p = db.q1("SELECT price FROM products WHERE id=%s AND shop_id=%s AND active", (pid, shop["id"]))
+        if p:
+            subtotal += float(p["price"] or 0) * qty
+    cop, discount, err = logic.coupon_check(shop, cop_code, subtotal)
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
+    return {"ok": True, "code": cop["code"], "label": logic.coupon_label(cop), "discount": discount}
+
+
+@router.post("/api/order/{code}/rate")
+async def api_rate(code: str, request: Request):
+    o = db.q1("SELECT * FROM orders WHERE code=%s", (code.upper(),)) or db.q1("SELECT * FROM orders WHERE code=%s", (code,))
+    if not o:
+        return JSONResponse({"error": "الطلب غير موجود"}, status_code=404)
+    if o["status"] != "delivered":
+        return JSONResponse({"error": "التقييم يتاح بعد تسليم الطلب."}, status_code=400)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        stars = int((body or {}).get("stars") or 0)
+    except Exception:
+        stars = 0
+    if stars < 1 or stars > 5:
+        return JSONResponse({"error": "اختر من 1 إلى 5 نجوم."}, status_code=400)
+    comment = str((body or {}).get("comment") or "").strip()[:300]
+    db.ex("""INSERT INTO ratings(shop_id, order_id, stars, comment) VALUES(%s,%s,%s,%s)
+             ON CONFLICT (order_id) DO UPDATE SET stars=EXCLUDED.stars, comment=EXCLUDED.comment""",
+          (o["shop_id"], o["id"], stars, comment))
+    r = logic.shop_rating(o["shop_id"])
+    return {"ok": True, "avg": r["avg"], "count": r["count"]}
+
+
 @router.get("/api/order/{code}")
 async def api_track(code: str):
     o = db.q1("SELECT * FROM orders WHERE code=%s", (code.upper(),))
@@ -72,15 +124,20 @@ async def api_track(code: str):
     if not o:
         return JSONResponse({"error": "الطلب غير موجود"}, status_code=404)
     shop = db.get_shop(o["shop_id"])
+    rated = db.q1("SELECT stars, comment FROM ratings WHERE order_id=%s", (o["id"],))
     return {"order": {
         "code": o["code"],
         "status": o["status"],
         "status_label": cfg.ORDER_STATUS.get(o["status"], o["status"]),
         "total": float(o["total"] or 0),
+        "discount": float(o.get("discount") or 0),
+        "coupon": o.get("coupon_code") or "",
         "items": o["items"] or [],
         "created_at": o["created_at"].isoformat() if o["created_at"] else None,
         "shop_name": shop["name"] if shop else "",
+        "shop_code": shop["code"] if shop else "",
         "shop_phone": shop["phone"] if shop else "",
+        "rating": {"stars": rated["stars"], "comment": rated["comment"]} if rated else None,
     }}
 
 
