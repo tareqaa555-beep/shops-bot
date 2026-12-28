@@ -132,21 +132,7 @@ async def handle_start(msg):
 
 
 async def show_store_card(tg_id, shop):
-    cnt = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s AND active", (shop["id"],))["c"]
-    open_ = db.shop_open(shop)
-    cat = cfg.CATEGORIES.get(shop["category"], shop["category"])
-    text = (f"🏪 <b>{tg.esc(shop['name'])}</b>\n"
-            f"{tg.esc(cat)} — {tg.esc(shop['city'])}\n"
-            f"🛍 {cnt} منتج\n")
-    if not open_:
-        text += "\nالمتجر متوقف مؤقتاً حالياً."
-        await tg.send_message(tg_id, text)
-        return
-    text += "\nتصفح المنتجات واطلب الآن 👇"
-    markup = tg.kb([[tg.btn("🛒 تسوّق الآن", url=store_url(shop))]])
-    if shop["phone"]:
-        markup["inline_keyboard"].append([tg.btn("📞 اتصل بالمحل", url=f"tel:{shop['phone']}")])
-    await tg.send_message(tg_id, text, markup)
+    await tg_shop_home(tg_id, shop)
 
 
 # ---------------- registration ----------------
@@ -701,6 +687,483 @@ async def settings_text_step(tg_id, text, field):
     await show_settings(tg_id, shop2)
 
 
+# ---------------- customer storefront inside Telegram ----------------
+
+def shop_logo_row(shop_id):
+    return db.q1("SELECT data, mime FROM shop_logos WHERE shop_id=%s", (shop_id,))
+
+
+def product_photo_arg(p):
+    row = db.q1("SELECT data, mime FROM product_photos WHERE product_id=%s", (p["id"],))
+    if row:
+        return bytes(row["data"]), (row["mime"] or "image/jpeg")
+    pf = p.get("photo_file_id") or ""
+    if pf.startswith("static:"):
+        return f"{cfg.APP_BASE}/static/{pf[7:]}", None
+    return None, None
+
+
+def active_products(shop_id):
+    return db.q("SELECT * FROM products WHERE shop_id=%s AND active ORDER BY sort, id", (shop_id,))
+
+
+def shop_categories(prods):
+    cats = []
+    for p in prods:
+        c = (p.get("category") or "").strip()
+        if c and c not in cats:
+            cats.append(c)
+    return cats
+
+
+def get_cart(tg_id, shop_id):
+    row = db.q1("SELECT items FROM carts WHERE tg_id=%s AND shop_id=%s", (tg_id, shop_id))
+    items = (row["items"] if row else {}) or {}
+    out = {}
+    for k, v in items.items():
+        try:
+            q = int(v)
+            if q > 0:
+                out[int(k)] = min(99, q)
+        except Exception:
+            pass
+    return out
+
+
+def set_cart(tg_id, shop_id, cart):
+    db.ex("""INSERT INTO carts(tg_id,shop_id,items,updated_at) VALUES(%s,%s,%s::jsonb,now())
+             ON CONFLICT (tg_id,shop_id) DO UPDATE SET items=EXCLUDED.items, updated_at=now()""",
+          (tg_id, shop_id, json.dumps({str(k): v for k, v in cart.items() if v > 0}, ensure_ascii=False)))
+
+
+def cart_totals(shop, cart):
+    prods = active_products(shop["id"])
+    by = {p["id"]: p for p in prods}
+    lines = []
+    subtotal = 0.0
+    for pid, q in cart.items():
+        p = by.get(pid)
+        if not p:
+            continue
+        lt = round(float(p["price"] or 0) * q, 2)
+        subtotal += lt
+        lines.append({"id": pid, "name": p["name"], "price": float(p["price"] or 0), "qty": q, "line_total": lt})
+    meta = shop.get("meta") or {}
+    fee = float(meta.get("delivery_fee") or 0) if lines else 0.0
+    mino = float(meta.get("min_order") or 0)
+    return lines, round(subtotal, 2), fee, round(subtotal + fee, 2), mino
+
+
+def short(s, n=20):
+    s = str(s or "")
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def _url_buttons(shop, p):
+    row = []
+    if p.get("whatsapp"):
+        row.append(tg.btn("💬 واتساب", url=f"https://wa.me/{p['whatsapp']}"))
+    if shop.get("phone") and p.get("show_call", True) is not False:
+        row.append(tg.btn("📞 اتصال", url=f"tel:{shop['phone']}"))
+    row.append(tg.btn("🌐 المتجر على الويب", url=store_url(shop)))
+    return row
+
+
+async def tg_shop_home(tg_id, shop):
+    if not db.shop_open(shop):
+        await tg.send_message(tg_id, f"⏸️ <b>{tg.esc(shop['name'])}</b>\nالمتجر متوقف مؤقتاً حالياً، حاول لاحقاً.")
+        return
+    p = logic.shop_prefs(shop)
+    code = shop["code"]
+    cat = cfg.CATEGORIES.get(shop["category"], shop["category"])
+    lines = [f"🏪 <b>{tg.esc(shop['name'])}</b>"]
+    meta = " · ".join([x for x in [cat, shop["city"]] if x])
+    if meta:
+        lines.append(tg.esc(meta))
+    if p["tagline"]:
+        lines.append(f"\n{tg.esc(p['tagline'])}")
+    if p["announcement"]:
+        lines.append(f"📢 {tg.esc(p['announcement'])}")
+    if p["hours"]:
+        lines.append(f"🕒 {tg.esc(p['hours'])}")
+    prods = active_products(shop["id"])
+    lines.append(f"\n🛍 {len(prods)} منتج — تصفح واطلب مباشرة من هنا 👇")
+    cart = get_cart(tg_id, shop["id"])
+    cc = sum(cart.values())
+    rows = [[tg.btn("🛍 تصفح المنتجات", callback_data=f"s:list:{code}:0")]]
+    cats = shop_categories(prods)
+    if cats:
+        crow = [tg.btn(f"🗂 {short(c, 16)}", callback_data=f"s:cat:{code}:{i}:0") for i, c in enumerate(cats[:6])]
+        for i in range(0, len(crow), 2):
+            rows.append(crow[i:i + 2])
+    if cc:
+        rows.append([tg.btn(f"🛒 السلة ({cc})", callback_data=f"s:cart:{code}")])
+    rows.append(_url_buttons(shop, p))
+    markup = tg.kb(rows)
+    logo = shop_logo_row(shop["id"])
+    if logo:
+        res = await tg.send_photo(tg_id, bytes(logo["data"]), caption="\n".join(lines), reply_markup=markup, mime=logo["mime"] or "image/jpeg")
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, "\n".join(lines), markup)
+
+
+async def tg_products_list(tg_id, shop, page=0, cat_idx=None):
+    code = shop["code"]
+    prods = active_products(shop["id"])
+    cats = shop_categories(prods)
+    title = f"🛍 <b>منتجات {tg.esc(shop['name'])}</b>"
+    if cat_idx is not None and 0 <= cat_idx < len(cats):
+        prods = [x for x in prods if (x.get("category") or "").strip() == cats[cat_idx]]
+        title += f"\n🗂 {tg.esc(cats[cat_idx])}"
+    if not prods:
+        await tg.send_message(tg_id, "لا توجد منتجات في هذا القسم حالياً.",
+                              tg.kb([[tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}")]]))
+        return
+    per = 6
+    pages = max(1, (len(prods) + per - 1) // per)
+    page = max(0, min(int(page or 0), pages - 1))
+    chunk = prods[page * per:(page + 1) * per]
+    rows = [[tg.btn(f"{p['name']} — {fmt_price(p['price'])} ريال", callback_data=f"s:prod:{code}:{p['id']}")] for p in chunk]
+    if pages > 1:
+        nav = []
+        if cat_idx is not None:
+            if page > 0:
+                nav.append(tg.btn("⬅️ السابق", callback_data=f"s:cat:{code}:{cat_idx}:{page - 1}"))
+            if page < pages - 1:
+                nav.append(tg.btn("التالي ➡️", callback_data=f"s:cat:{code}:{cat_idx}:{page + 1}"))
+        else:
+            if page > 0:
+                nav.append(tg.btn("⬅️ السابق", callback_data=f"s:list:{code}:{page - 1}"))
+            if page < pages - 1:
+                nav.append(tg.btn("التالي ➡️", callback_data=f"s:list:{code}:{page + 1}"))
+        if nav:
+            rows.append(nav)
+    cart = get_cart(tg_id, shop["id"])
+    cc = sum(cart.values())
+    bottom = []
+    if cc:
+        bottom.append(tg.btn(f"🛒 السلة ({cc})", callback_data=f"s:cart:{code}"))
+    bottom.append(tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}"))
+    rows.append(bottom)
+    title += f"\n{len(prods)} منتج" + (f" — صفحة {page + 1}/{pages}" if pages > 1 else "")
+    await tg.send_message(tg_id, title, tg.kb(rows))
+
+
+async def tg_product_card(tg_id, shop, pid):
+    code = shop["code"]
+    p = db.q1("SELECT * FROM products WHERE id=%s AND shop_id=%s AND active", (pid, shop["id"]))
+    if not p:
+        await tg.send_message(tg_id, "المنتج غير متوفر.", tg.kb([[tg.btn("🔙 المنتجات", callback_data=f"s:list:{code}:0")]]))
+        return
+    cart = get_cart(tg_id, shop["id"])
+    qty = cart.get(p["id"], 0)
+    cc = sum(cart.values())
+    lines = [f"🛍 <b>{tg.esc(p['name'])}</b>"]
+    if p["description"]:
+        lines.append(tg.esc(p["description"]))
+    lines.append(f"\n💰 <b>{fmt_price(p['price'])} ريال</b>")
+    if qty:
+        lines.append(f"في سلتك: {qty}")
+    rows = []
+    if qty > 0:
+        rows.append([tg.btn(f"➕ أضف المزيد (في السلة {qty})", callback_data=f"s:add:{code}:{p['id']}")])
+    else:
+        rows.append([tg.btn("🛒 أضف إلى السلة", callback_data=f"s:add:{code}:{p['id']}")])
+    if cc:
+        rows.append([tg.btn(f"🧺 عرض السلة ({cc})", callback_data=f"s:cart:{code}")])
+    back = f"s:list:{code}:0"
+    pcat = (p.get("category") or "").strip()
+    if pcat:
+        cats_now = shop_categories(active_products(shop["id"]))
+        if pcat in cats_now:
+            back = f"s:cat:{code}:{cats_now.index(pcat)}:0"
+    rows.append([tg.btn("🔙 رجوع للمنتجات", callback_data=back)])
+    markup = tg.kb(rows)
+    arg, mime = product_photo_arg(p)
+    if arg:
+        res = await tg.send_photo(tg_id, arg, caption="\n".join(lines), reply_markup=markup, mime=mime)
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, "\n".join(lines), markup)
+
+
+async def tg_cart_screen(tg_id, shop):
+    code = shop["code"]
+    cart = get_cart(tg_id, shop["id"])
+    lines_db, subtotal, fee, total, mino = cart_totals(shop, cart)
+    if not lines_db:
+        await tg.send_message(tg_id, "🛒 سلتك فاضية.\nتصفح منتجات المتجر وأضف ما يعجبك:",
+                              tg.kb([[tg.btn("🛍 تصفح المنتجات", callback_data=f"s:list:{code}:0")],
+                                     [tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}")]]))
+        return
+    text = [f"🛒 <b>سلة الطلبات — {tg.esc(shop['name'])}</b>", ""]
+    rows = []
+    for l in lines_db:
+        text.append(f"• {l['qty']}× {tg.esc(l['name'])} — {fmt_price(l['line_total'])} ريال")
+        rows.append([tg.btn("➖", callback_data=f"s:cd:{code}:{l['id']}"),
+                     tg.btn(f"{short(l['name'], 16)} ×{l['qty']}", callback_data=f"s:prod:{code}:{l['id']}"),
+                     tg.btn("➕", callback_data=f"s:ci:{code}:{l['id']}")])
+    text.append("")
+    text.append(f"المجموع الفرعي: {fmt_price(subtotal)} ريال")
+    if fee > 0:
+        text.append(f"🚚 رسوم التوصيل: {fmt_price(fee)} ريال")
+    text.append(f"<b>الإجمالي: {fmt_price(total)} ريال</b>")
+    ok = True
+    if mino and subtotal < mino:
+        ok = False
+        text.append(f"\n⚠️ الحد الأدنى للطلب {fmt_price(mino)} ريال. أضف منتجات أكثر.")
+    if ok:
+        rows.append([tg.btn("✅ إتمام الطلب", callback_data=f"s:checkout:{code}")])
+    rows.append([tg.btn("🛍 متابعة التسوق", callback_data=f"s:list:{code}:0"), tg.btn("🗑 تفريغ السلة", callback_data=f"s:clear:{code}")])
+    rows.append([tg.btn("🔙 الرئيسية", callback_data=f"s:home:{code}")])
+    await tg.send_message(tg_id, "\n".join(text), tg.kb(rows))
+
+
+async def tg_confirm_screen(tg_id, shop, data):
+    code = shop["code"]
+    cart = get_cart(tg_id, shop["id"])
+    lines_db, subtotal, fee, total, mino = cart_totals(shop, cart)
+    if not lines_db:
+        await tg.send_message(tg_id, "سلتك فاضية.", tg.kb([[tg.btn("🛍 تصفح المنتجات", callback_data=f"s:list:{code}:0")]]))
+        return
+    text = [f"🧾 <b>تأكيد الطلب — {tg.esc(shop['name'])}</b>", "",
+            f"👤 {tg.esc(data.get('name', ''))}", f"📞 {tg.esc(data.get('phone', ''))}"]
+    if data.get("address"):
+        text.append(f"📍 {tg.esc(data['address'])}")
+    if data.get("note"):
+        text.append(f"📝 {tg.esc(data['note'])}")
+    text.append("— — —")
+    for l in lines_db:
+        text.append(f"• {l['qty']}× {tg.esc(l['name'])} — {fmt_price(l['line_total'])} ريال")
+    if fee > 0:
+        text.append(f"🚚 رسوم التوصيل: {fmt_price(fee)} ريال")
+    text.append(f"<b>الإجمالي: {fmt_price(total)} ريال</b>")
+    rows = [[tg.btn("✅ تأكيد الطلب", callback_data=f"s:confirm:{code}")],
+            [tg.btn("✏️ تعديل العنوان", callback_data=f"s:edit:{code}"), tg.btn("❌ إلغاء", callback_data=f"s:cancel:{code}")]]
+    await tg.send_message(tg_id, "\n".join(text), tg.kb(rows))
+
+
+async def buy_step(tg_id, msg, step):
+    st = db.get_state(tg_id)
+    data = dict((st["data"] if st else {}) or {})
+    shop = db.get_shop(data.get("shop_id"))
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    text = (msg.get("text") or "").strip()
+    skip = ("تخطي", "تخطى", "skip", "-")
+    if step == "name":
+        if len(text) < 2:
+            await tg.send_message(tg_id, "اكتب اسمك من فضلك:")
+            return
+        data["name"] = text[:80]
+        data["step"] = "phone"
+        db.set_state(tg_id, "buy_phone", data)
+        await tg.send_message(tg_id, "📞 اكتب رقم جوالك:")
+        return
+    if step == "phone":
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if len(digits) < 7:
+            await tg.send_message(tg_id, "اكتب رقم جوال صحيح:")
+            return
+        data["phone"] = text[:30]
+        data["step"] = "address"
+        db.set_state(tg_id, "buy_address", data)
+        await tg.send_message(tg_id, "📍 اكتب عنوانك / الحي (أو أرسل «تخطي»):")
+        return
+    if step == "address":
+        data["address"] = "" if text in skip else text[:300]
+        data["step"] = "note"
+        db.set_state(tg_id, "buy_note", data)
+        await tg.send_message(tg_id, "📝 أي ملاحظات على الطلب؟ (أو أرسل «تخطي»):")
+        return
+    if step == "note":
+        data["note"] = "" if text in skip else text[:300]
+        data["step"] = "confirm"
+        db.set_state(tg_id, "buy_confirm", data)
+        await tg_confirm_screen(tg_id, shop, data)
+        return
+
+
+async def handle_store_cb(cb, data):
+    tg_id = cb["from"]["id"]
+    mid = (cb.get("message") or {}).get("message_id")
+    parts = data.split(":")
+    act = parts[1] if len(parts) > 1 else ""
+    code = parts[2] if len(parts) > 2 else ""
+    shop = db.get_shop_by_code(code)
+
+    async def ack(t="", alert=False):
+        await tg.answer_cb(cb["id"], t, alert)
+
+    async def fresh():
+        if mid:
+            try:
+                await tg.delete_message(tg_id, mid)
+            except Exception:
+                pass
+
+    if not shop:
+        await ack("المتجر غير موجود")
+        return
+    if act == "home":
+        await ack()
+        await fresh()
+        await tg_shop_home(tg_id, shop)
+        return
+    if not db.shop_open(shop):
+        await ack("المتجر متوقف مؤقتاً حالياً", alert=True)
+        return
+    sid = shop["id"]
+    try:
+        if act == "list":
+            page = int(parts[3]) if len(parts) > 3 else 0
+            await ack()
+            await fresh()
+            await tg_products_list(tg_id, shop, page)
+            return
+        if act == "cat":
+            idx = int(parts[3]) if len(parts) > 3 else 0
+            page = int(parts[4]) if len(parts) > 4 else 0
+            await ack()
+            await fresh()
+            await tg_products_list(tg_id, shop, page, idx)
+            return
+        if act == "prod":
+            pid = int(parts[3])
+            await ack()
+            await fresh()
+            await tg_product_card(tg_id, shop, pid)
+            return
+        if act == "add":
+            pid = int(parts[3])
+            p = db.q1("SELECT id FROM products WHERE id=%s AND shop_id=%s AND active", (pid, sid))
+            if not p:
+                await ack("المنتج غير متوفر", alert=True)
+                return
+            cart = get_cart(tg_id, sid)
+            cart[pid] = min(99, cart.get(pid, 0) + 1)
+            set_cart(tg_id, sid, cart)
+            await ack("أُضيف إلى السلة ✅")
+            await fresh()
+            await tg_product_card(tg_id, shop, pid)
+            return
+        if act in ("ci", "cd"):
+            pid = int(parts[3])
+            cart = get_cart(tg_id, sid)
+            if act == "ci":
+                cart[pid] = min(99, cart.get(pid, 0) + 1)
+            else:
+                cart[pid] = cart.get(pid, 0) - 1
+                if cart[pid] <= 0:
+                    cart.pop(pid, None)
+            set_cart(tg_id, sid, cart)
+            await ack("تم")
+            await fresh()
+            await tg_cart_screen(tg_id, shop)
+            return
+        if act == "clear":
+            set_cart(tg_id, sid, {})
+            await ack("تم تفريغ السلة")
+            await fresh()
+            await tg_cart_screen(tg_id, shop)
+            return
+        if act == "cart":
+            await ack()
+            await fresh()
+            await tg_cart_screen(tg_id, shop)
+            return
+        if act == "checkout":
+            cart = get_cart(tg_id, sid)
+            lines_db, subtotal, fee, total, mino = cart_totals(shop, cart)
+            if not lines_db:
+                await ack("السلة فاضية", alert=True)
+                return
+            if mino and subtotal < mino:
+                await ack(f"الحد الأدنى للطلب {fmt_price(mino)} ريال", alert=True)
+                return
+            db.set_state(tg_id, "buy_name", {"shop_id": sid, "code": code, "step": "name"})
+            await ack()
+            await fresh()
+            await tg.send_message(tg_id, "✍️ اكتب اسمك:")
+            return
+        if act == "edit":
+            st = db.get_state(tg_id)
+            sd = dict((st["data"] if st else {}) or {})
+            if sd.get("shop_id") != sid:
+                await ack("انتهت الجلسة، ابدأ الطلب من جديد", alert=True)
+                return
+            sd["step"] = "address"
+            db.set_state(tg_id, "buy_address", sd)
+            await ack()
+            await fresh()
+            await tg.send_message(tg_id, "📍 اكتب عنوانك / الحي (أو أرسل «تخطي»):")
+            return
+        if act == "cancel":
+            db.clear_state(tg_id)
+            await ack("تم الإلغاء")
+            await fresh()
+            await tg_cart_screen(tg_id, shop)
+            return
+        if act == "confirm":
+            st = db.get_state(tg_id)
+            sd = dict((st["data"] if st else {}) or {})
+            if not sd or sd.get("shop_id") != sid or sd.get("step") != "confirm" or not sd.get("phone"):
+                await ack("انتهت الجلسة، ابدأ الطلب من جديد", alert=True)
+                return
+            cart = get_cart(tg_id, sid)
+            payload = {"name": sd.get("name", ""), "phone": sd.get("phone", ""),
+                       "address": sd.get("address", ""), "note": sd.get("note", ""),
+                       "items": [{"id": pid, "qty": q} for pid, q in cart.items()]}
+            order, err = logic.create_order(shop, payload)
+            if err:
+                await ack(err, alert=True)
+                return
+            set_cart(tg_id, sid, {})
+            db.clear_state(tg_id)
+            try:
+                await notify_owner_new_order(shop, order)
+            except Exception:
+                log.exception("notify owner failed")
+            await ack("تم إرسال طلبك ✅")
+            await fresh()
+            msg = (f"✅ <b>تم إرسال طلبك!</b>\n\n"
+                   f"رقم الطلب: <code>{order['code']}</code>\n"
+                   f"الإجمالي: <b>{fmt_price(order['total'])} ريال</b>\n"
+                   f"الحالة: {cfg.ORDER_STATUS.get(order['status'], order['status'])}\n\n"
+                   f"المحل وصله طلبك وراح يتواصل معك.")
+            await tg.send_message(tg_id, msg, tg.kb([
+                [tg.btn("🔄 تحديث حالة الطلب", callback_data=f"s:track:{code}:{order['code']}")],
+                [tg.btn("🛍 متابعة التسوق", callback_data=f"s:home:{code}")]]))
+            return
+        if act == "track":
+            ocode = parts[3] if len(parts) > 3 else ""
+            o = db.q1("SELECT * FROM orders WHERE code=%s AND shop_id=%s", (ocode, sid))
+            await ack()
+            await fresh()
+            if not o:
+                await tg.send_message(tg_id, "الطلب غير موجود.", tg.kb([[tg.btn("🔙 المتجر", callback_data=f"s:home:{code}")]]))
+                return
+            stats = {"new": "🕒 جديد — بانتظار تأكيد المحل", "processing": "⏳ قيد التجهيز",
+                     "delivered": "✅ تم التسليم", "cancelled": "❌ ملغي"}
+            text = (f"🧾 <b>طلب {o['code']}</b>\n"
+                    f"الحالة: {stats.get(o['status'], cfg.ORDER_STATUS.get(o['status'], o['status']))}\n"
+                    f"الإجمالي: <b>{fmt_price(o['total'])} ريال</b>\n"
+                    f"من: {tg.esc(shop['name'])}")
+            await tg.send_message(tg_id, text, tg.kb([
+                [tg.btn("🔄 تحديث الحالة", callback_data=f"s:track:{code}:{o['code']}")],
+                [tg.btn("🔙 المتجر", callback_data=f"s:home:{code}")]]))
+            return
+        await ack()
+    except Exception:
+        log.exception("store callback failed: %s", data)
+        try:
+            await ack("صار خطأ، جرب مرة ثانية")
+        except Exception:
+            pass
+
+
 # ---------------- customization ----------------
 
 CUST_PROMPTS = {
@@ -976,6 +1439,10 @@ async def handle_message(msg):
         await tg.send_message(tg_id, f"معرّفك: <code>{tg_id}</code>")
         return
 
+    if state in ("buy_name", "buy_phone", "buy_address", "buy_note") and text:
+        await buy_step(tg_id, msg, state[4:])
+        return
+
     shop = db.get_shop_by_owner(tg_id)
 
     if state == "reg_name" and text:
@@ -1083,6 +1550,9 @@ async def handle_callback(cb):
         if tg_id == cfg.ADMIN_TG and data.startswith("adm:"):
             await ack()
             await admin_home(tg_id)
+            return
+        if data.startswith("s:"):
+            await handle_store_cb(cb, data)
             return
         if not shop:
             await ack("أنشئ متجرك أولاً")
