@@ -150,6 +150,7 @@ def shop_public(shop):
         "phone": shop["phone"] or "",
         "open": open_,
         "products": products,
+        "rating": shop_rating(shop["id"]),
     }
     data.update(shop_prefs(shop))
     return data
@@ -161,6 +162,12 @@ def create_order(shop, payload):
         return None, "المتجر متوقف حالياً ولا يستقبل طلبات جديدة."
     name = (payload.get("name") or "").strip()[:80]
     phone = (payload.get("phone") or "").strip()[:30]
+    customer_tg = payload.get("tg_id") or None
+    try:
+        customer_tg = int(customer_tg) if customer_tg else None
+    except Exception:
+        customer_tg = None
+    coupon_in = (payload.get("coupon") or payload.get("coupon_code") or "").strip().upper()[:32]
     address = (payload.get("address") or "").strip()[:300]
     note = (payload.get("note") or "").strip()[:300]
     items_in = payload.get("items") or []
@@ -206,13 +213,24 @@ def create_order(shop, payload):
     if fee > 0:
         lines.append({"id": 0, "name": "رسوم التوصيل", "price": round(fee, 2), "qty": 1, "line_total": round(fee, 2)})
         total += fee
-    total = round(total, 2)
+    discount = 0.0
+    coupon_code = ""
+    if coupon_in:
+        cop, discount, cerr = coupon_check(shop, coupon_in, total - fee)
+        if cerr:
+            return None, cerr
+        coupon_code = cop["code"]
+        lines.append({"id": 0, "name": f"خصم كوبون {coupon_code}", "price": -round(discount, 2), "qty": 1, "line_total": -round(discount, 2)})
+        total -= discount
+        db.ex("UPDATE coupons SET used=used+1 WHERE id=%s", (cop["id"],))
+    total = round(max(0.0, total), 2)
     code = db.new_order_code()
     logj = [{"status": "new", "at": now_utc().isoformat()}]
-    order = db.ex("""INSERT INTO orders(shop_id,code,customer_name,customer_phone,address,note,total,items,status,log)
-                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,'new',%s::jsonb) RETURNING *""",
+    order = db.ex("""INSERT INTO orders(shop_id,code,customer_name,customer_phone,address,note,total,items,status,log,customer_tg,coupon_code,discount)
+                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,'new',%s::jsonb,%s,%s,%s) RETURNING *""",
                   (shop["id"], code, name, phone, address, note, total,
-                   json.dumps(lines, ensure_ascii=False), json.dumps(logj, ensure_ascii=False)))
+                   json.dumps(lines, ensure_ascii=False), json.dumps(logj, ensure_ascii=False),
+                   customer_tg, coupon_code, round(discount, 2)))
     return order, None
 
 
@@ -465,6 +483,9 @@ def shop_report_stats(shop, days=30):
     top = sorted(by_prod.items(), key=lambda kv: (kv[1]["qty"], kv[1]["rev"]), reverse=True)
     prods = db.q("SELECT id, name FROM products WHERE shop_id=%s AND active ORDER BY id", (shop["id"],))
     sold_names = set(by_prod.keys())
+    today = now_utc().astimezone(ADEN).date()
+    vis = db.q1("SELECT COALESCE(SUM(count),0) AS c FROM shop_visits WHERE shop_id=%s AND day > %s", (shop["id"], today - timedelta(days=days)))
+    visitors = int((vis or {}).get("c") or 0)
     stagnant = [p["name"] for p in prods if p["name"] not in sold_names]
     return {
         "days": days,
@@ -477,7 +498,94 @@ def shop_report_stats(shop, days=30):
         "products": len(prods),
         "stagnant": stagnant[:10],
         "stagnant_count": len(stagnant),
+        "visitors": visitors,
+        "visitors_daily": round(visitors / max(1, days), 1),
     }
+
+
+def shop_rating(shop_id):
+    row = db.q1("SELECT COUNT(*) AS c, AVG(stars)::float AS a FROM ratings WHERE shop_id=%s", (shop_id,))
+    if not row or not row["c"]:
+        return {"avg": 0.0, "count": 0}
+    return {"avg": round(float(row["a"] or 0), 2), "count": int(row["c"])}
+
+
+def track_visit(shop_id):
+    try:
+        today = now_utc().astimezone(ADEN).date()
+        db.ex("""INSERT INTO shop_visits(shop_id,day,count) VALUES(%s,%s,1)
+                 ON CONFLICT (shop_id,day) DO UPDATE SET count=shop_visits.count+1""", (shop_id, today))
+    except Exception:
+        log.exception("track_visit failed")
+
+
+def coupon_check(shop, code, subtotal):
+    """Validate a coupon for a shop and subtotal. Returns (coupon_row, discount, error)."""
+    code = (code or "").strip().upper()
+    if not code:
+        return None, 0.0, "اكتب كود الخصم."
+    cop = db.q1("SELECT * FROM coupons WHERE shop_id=%s AND UPPER(code)=%s", (shop["id"], code))
+    if not cop or not cop.get("active"):
+        return None, 0.0, "كود الخصم غير صحيح."
+    if cop.get("max_uses") and int(cop["used"] or 0) >= int(cop["max_uses"]):
+        return None, 0.0, "انتهى استخدام هذا الكوبون."
+    min_t = float(cop.get("min_total") or 0)
+    if min_t and float(subtotal) < min_t:
+        return None, 0.0, f"الكوبون يعمل للطلبات من {('%.2f' % min_t).rstrip('0').rstrip('.')} ريال."
+    val = float(cop.get("value") or 0)
+    discount = round(float(subtotal) * val / 100.0, 2) if cop.get("kind") == "pct" else float(val)
+    discount = round(min(discount, float(subtotal)), 2)
+    if discount <= 0:
+        return None, 0.0, "الكوبون غير صالح."
+    return cop, discount, None
+
+
+def coupon_label(cop):
+    v = float(cop.get("value") or 0)
+    vs = ("%.2f" % v).rstrip("0").rstrip(".")
+    return (f"{vs}%" if cop.get("kind") == "pct" else f"{vs} ريال")
+
+
+def normalize_phone(phone):
+    d = re.sub(r"[^0-9]", "", str(phone or ""))
+    if d.startswith("00"):
+        d = d[2:]
+    if d.startswith("0"):
+        d = "967" + d[1:]
+    elif len(d) == 9 and d.startswith("7"):
+        d = "967" + d
+    return d
+
+
+ORDER_WA_MSGS = {
+    "new": "مرحباً {name}، وصلنا طلبك #{code} من {shop} بمبلغ {total} ريال. طلبك قيد التأكيد وراح نبدأ تجهيزه قريباً.",
+    "processing": "مرحباً {name}، طلبك #{code} من {shop} قيد التجهيز الآن. بنبلغك أول ما يخرج للتوصيل.",
+    "delivered": "مرحباً {name}، تم تسليم طلبك #{code} من {shop}. شكراً لثقتك! تقييمك يهمنا.",
+    "cancelled": "مرحباً {name}، نأسف لإلغاء طلبك #{code} من {shop}. تواصل معنا لأي استفسار.",
+}
+
+
+def wa_customer_link(shop, order):
+    """wa.me link to message the customer with a ready Arabic message for the order status."""
+    num = normalize_phone(order.get("customer_phone"))
+    if len(num) < 10:
+        return ""
+    tpl = ORDER_WA_MSGS.get(order.get("status"), ORDER_WA_MSGS["new"])
+    total = float(order.get("total") or 0)
+    ts = ("%.2f" % total).rstrip("0").rstrip(".")
+    msg = tpl.format(name=(order.get("customer_name") or "").strip() or "عميل", code=order.get("code", ""),
+                     shop=shop.get("name", ""), total=ts)
+    from urllib.parse import quote
+    return "https://wa.me/" + num + "?text=" + quote(msg)
+
+
+def broadcast_targets(shop_id):
+    rows = db.q("""SELECT DISTINCT customer_tg FROM orders
+                   WHERE shop_id=%s AND customer_tg IS NOT NULL
+                   ORDER BY customer_tg""", (shop_id,))
+    shop = db.get_shop(shop_id)
+    owner = shop["owner_tg"] if shop else None
+    return [r["customer_tg"] for r in rows if r["customer_tg"] and r["customer_tg"] != owner]
 
 
 def award_referral(new_shop_id, referrer_shop_id):
