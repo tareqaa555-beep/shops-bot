@@ -62,6 +62,22 @@ SHOP_STATUS = {
     "paused": "موقوف مؤقتاً",
 }
 
+THEMES = {
+    "royal": {"name": "ملكي — كحلي وذهبي", "primary": "#0f1b2d", "accent": "#c8962e", "bg": "#f5f6f8"},
+    "emerald": {"name": "زمردي — أخضر وذهبي", "primary": "#0f3d2e", "accent": "#c9a227", "bg": "#f4f7f5"},
+    "rose": {"name": "وردي — عنابي ووردي", "primary": "#4a1a2c", "accent": "#d4698a", "bg": "#fbf5f7"},
+    "sky": {"name": "بحري — أزرق وفيروزي", "primary": "#0d2c47", "accent": "#1fa2c4", "bg": "#f3f8fb"},
+    "coffee": {"name": "قهوة — بني وذهبي", "primary": "#3a2416", "accent": "#c8873f", "bg": "#faf6f1"},
+    "violet": {"name": "بنفسجي — بنفسجي وذهبي", "primary": "#2e1a47", "accent": "#b98a2e", "bg": "#f7f4fb"},
+    "crimson": {"name": "أحمر — أحمر داكن وذهبي", "primary": "#3b0d0d", "accent": "#d4a537", "bg": "#f8f4f4"},
+    "mono": {"name": "أسود — أسود وفضي", "primary": "#18181b", "accent": "#d4d4d8", "bg": "#f4f4f5"},
+}
+
+# مفاتيح تخصيص المتجر المحفوظة في shops.meta
+CUSTOM_KEYS = ["tagline", "announcement", "theme", "primary", "accent",
+               "show_search", "show_categories", "show_call", "whatsapp",
+               "delivery_fee", "min_order", "pay_note", "hours"]
+
 DEFAULT_SETTINGS = {
     "plans": {
         "basic": {"name": "الأساسية", "price_yer": 5000, "max_products": 100},
