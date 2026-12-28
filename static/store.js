@@ -10,6 +10,44 @@
   function fmt(n) { const f = Number(n || 0); return Number.isInteger(f) ? String(f) : f.toFixed(2).replace(/0$/, ''); }
   function esc(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
+  function hexRgb(h) {
+    h = String(h || '').replace('#', '');
+    if (h.length === 3) h = h.split('').map(c => c + c).join('');
+    if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  function rgbHex(r, g, b) {
+    const c = v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+    return '#' + c(r) + c(g) + c(b);
+  }
+  function mix(hex, pct) {
+    const rgb = hexRgb(hex); if (!rgb) return hex;
+    return rgbHex(rgb[0] + (255 - rgb[0]) * pct, rgb[1] + (255 - rgb[1]) * pct, rgb[2] + (255 - rgb[2]) * pct);
+  }
+  function lum(hex) {
+    const rgb = hexRgb(hex); if (!rgb) return 0;
+    const f = c => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]);
+  }
+  function contrastText(hex) { return lum(hex) > 0.42 ? '#111827' : '#ffffff'; }
+
+  function applyTheme(th) {
+    if (!th) return;
+    const root = document.documentElement.style;
+    const primary = hexRgb(th.primary) ? th.primary : '#0f1b2d';
+    const accent = hexRgb(th.accent) ? th.accent : '#c8962e';
+    root.setProperty('--ink', primary);
+    root.setProperty('--ink2', mix(primary, 0.18));
+    root.setProperty('--gold', accent);
+    root.setProperty('--gold2', mix(accent, 0.22));
+    root.setProperty('--gold-ink', contrastText(accent));
+    root.setProperty('--bg', hexRgb(th.bg) ? th.bg : '#f5f6f8');
+    const mt = document.querySelector('meta[name="theme-color"]');
+    if (mt) mt.setAttribute('content', hexRgb(th.bg) ? th.bg : '#ffffff');
+    const ann = $('announce');
+    if (ann) ann.style.color = contrastText(accent);
+  }
+
   state.cart = lsGet(LS_CART, {});
 
   async function load() {
@@ -31,11 +69,28 @@
   function renderShop() {
     const s = state.shop;
     document.title = s.name + ' — المتجر';
+    applyTheme(s.theme);
     $('shopName').textContent = s.name;
-    $('shopLogo').textContent = (s.name || 'م').trim().charAt(0);
+    if (s.logo) {
+      $('shopLogo').innerHTML = '<img src="' + esc(s.logo) + '" alt="' + esc(s.name) + '">';
+    } else {
+      $('shopLogo').textContent = (s.name || 'م').trim().charAt(0);
+    }
     $('shopMeta').textContent = [s.category, s.city].filter(Boolean).join(' · ');
+    const tg = $('shopTagline');
+    if (s.tagline) { tg.textContent = s.tagline; tg.classList.remove('hidden'); } else { tg.classList.add('hidden'); }
+    const hrs = $('shopHours');
+    if (s.hours) { hrs.textContent = '🕒 ' + s.hours; hrs.classList.remove('hidden'); } else { hrs.classList.add('hidden'); }
+    const ann = $('announce');
+    if (s.announcement) { ann.textContent = s.announcement; ann.classList.remove('hidden'); } else { ann.classList.add('hidden'); }
     $('productsCount').textContent = s.products.length ? s.products.length + ' منتج' : '';
-    if (s.phone) { $('callLink').href = 'tel:' + s.phone; $('callLink').classList.remove('hidden'); }
+    if (s.phone && s.show_call !== false) { $('callLink').href = 'tel:' + s.phone; $('callLink').classList.remove('hidden'); }
+    else { $('callLink').classList.add('hidden'); }
+    const wa = $('waLink');
+    if (s.whatsapp) { wa.href = 'https://wa.me/' + String(s.whatsapp).replace(/\D/g, ''); wa.classList.remove('hidden'); }
+    else { wa.classList.add('hidden'); }
+    if (s.show_search === false) $('searchWrap').classList.add('hidden');
+    if (s.pay_note) $('payNote').textContent = s.pay_note;
     if (!s.open) {
       $('main').classList.add('hidden');
       $('cartBar').classList.add('hidden');
@@ -48,8 +103,9 @@
   }
 
   function renderChips() {
-    const cats = [...new Set(state.products.map(p => p.category).filter(Boolean))];
     const box = $('chips');
+    if (state.shop && state.shop.show_categories === false) { box.innerHTML = ''; return; }
+    const cats = [...new Set(state.products.map(p => p.category).filter(Boolean))];
     if (!cats.length) { box.innerHTML = ''; return; }
     box.innerHTML = '<button class="chip' + (state.filter === 'all' ? ' active' : '') + '" data-cat="all">الكل</button>' +
       cats.map(c => '<button class="chip' + (state.filter === c ? ' active' : '') + '" data-cat="' + esc(c) + '">' + esc(c) + '</button>').join('');
@@ -100,8 +156,11 @@
   function cartTotals() {
     const lines = cartLines();
     const count = lines.reduce((a, l) => a + l.qty, 0);
-    const total = lines.reduce((a, l) => a + l.qty * l.price, 0);
-    return { lines, count, total };
+    const subtotal = lines.reduce((a, l) => a + l.qty * l.price, 0);
+    const s = state.shop || {};
+    const fee = count > 0 ? Number(s.delivery_fee || 0) : 0;
+    const total = subtotal + fee;
+    return { lines, count, subtotal, fee, total };
   }
 
   function renderCartBar() {
@@ -121,8 +180,17 @@
     $('checkoutSheet').classList.add('hidden');
   }
 
+  function fillCheckoutTotals() {
+    const t = cartTotals();
+    $('checkSub').textContent = fmt(t.subtotal);
+    $('checkFeeLine').classList.toggle('hidden', !(t.fee > 0));
+    $('checkFee').textContent = fmt(t.fee);
+    $('checkTotal').textContent = fmt(t.total);
+    return t;
+  }
+
   function renderCartSheet() {
-    const { lines, total } = cartTotals();
+    const { lines, total, fee } = cartTotals();
     if (!lines.length) { closeSheets(); return; }
     $('cartItems').innerHTML = lines.map(l =>
       '<div class="cart-item"><div class="ci-name">' + esc(l.name) + '<div class="ci-price">' + fmt(l.price) + ' ريال</div></div>' +
@@ -130,12 +198,13 @@
     ).join('');
     $('cartItems').querySelectorAll('[data-cinc]').forEach(b => b.onclick = () => { changeQty(+b.dataset.cinc, 1); renderCartSheet(); });
     $('cartItems').querySelectorAll('[data-cdec]').forEach(b => b.onclick = () => { changeQty(+b.dataset.cdec, -1); renderCartSheet(); });
-    $('checkTotal').textContent = fmt(total);
+    $('cartFeeLine').classList.toggle('hidden', !(fee > 0));
+    $('cartFee').textContent = fmt(fee);
     if ($('cartSheetTotal')) $('cartSheetTotal').textContent = fmt(total);
   }
 
   $('openCart').onclick = () => { renderCartSheet(); openSheet('cartSheet'); };
-  $('goCheckout').onclick = () => { $('cartSheet').classList.add('hidden'); $('checkTotal').textContent = fmt(cartTotals().total); openSheet('checkoutSheet'); };
+  $('goCheckout').onclick = () => { $('cartSheet').classList.add('hidden'); fillCheckoutTotals(); openSheet('checkoutSheet'); };
   $('overlay').onclick = closeSheets;
   document.querySelectorAll('[data-close]').forEach(b => b.onclick = closeSheets);
   $('search').oninput = (e) => { state.search = e.target.value.trim(); renderProducts(); };
@@ -144,8 +213,14 @@
     e.preventDefault();
     const err = $('orderError');
     err.classList.add('hidden');
-    const { lines } = cartTotals();
+    const { lines, subtotal } = cartTotals();
     if (!lines.length) { err.textContent = 'السلة فاضية'; err.classList.remove('hidden'); return; }
+    const minOrder = Number((state.shop || {}).min_order || 0);
+    if (minOrder && subtotal < minOrder) {
+      err.textContent = 'الحد الأدنى للطلب ' + fmt(minOrder) + ' ريال. أضف منتجات أكثر.';
+      err.classList.remove('hidden');
+      return;
+    }
     const payload = {
       name: $('cName').value.trim(),
       phone: $('cPhone').value.trim(),
