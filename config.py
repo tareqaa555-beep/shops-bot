@@ -36,6 +36,8 @@ MODE = env("MODE", "webhook" if WEBHOOK_BASE else "polling")
 PORT = int(env("PORT", "8000"))
 TG_DRY = env("TG_DRY", "0") == "1"
 APP_BASE = env("APP_BASE", WEBHOOK_BASE).rstrip("/")
+GEMINI_API_KEY = env("GEMINI_API_KEY")
+GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
 
 CATEGORIES = {
     "grocery": "بقالة ومواد غذائية",
