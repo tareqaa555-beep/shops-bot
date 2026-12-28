@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS products (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
+CREATE TABLE IF NOT EXISTS shop_logos (
+  shop_id BIGINT PRIMARY KEY REFERENCES shops(id) ON DELETE CASCADE,
+  mime TEXT DEFAULT 'image/jpeg',
+  data BYTEA NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS product_photos (
   product_id BIGINT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
   mime TEXT DEFAULT 'image/jpeg',
