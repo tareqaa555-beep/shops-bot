@@ -80,12 +80,12 @@ def dashboard(tg_id, shop):
             f"🎁 نقاطك: {pts}\n\n"
             f"اختر ما تريد:")
     rows = [
-        [tg.btn("🛍 المنتجات", callback_data="prod:list:0"), tg.btn(f"🧾 الطلبات ({new_orders})", callback_data="orders:list:0")],
-        [tg.btn("➕ إضافة منتج", callback_data="prod:add"), tg.btn("🔗 رابط المتجر و QR", callback_data="link")],
+        [tg.btn("🛍 المنتجات", callback_data="prod:list:0"), tg.btn("🗂 الأقسام", callback_data="sc:home")],
+        [tg.btn(f"🧾 الطلبات ({new_orders})", callback_data="orders:list:0"), tg.btn("➕ إضافة منتج", callback_data="prod:add")],
+        [tg.btn("🔗 رابط المتجر و QR", callback_data="link"), tg.btn("🎟 كوبونات الخصم", callback_data="cup:list")],
         [tg.btn("🤖 مساعد الذكاء", callback_data="ai:menu"), tg.btn(f"🎁 الإحالة والنقاط ({pts})", callback_data="ref:home")],
-        [tg.btn("🎟 كوبونات الخصم", callback_data="cup:list"), tg.btn("🎨 تخصيص المتجر", callback_data="cust:home")],
-        [tg.btn("✏️ الإعدادات", callback_data="settings"), tg.btn("💳 الاشتراك", callback_data="sub")],
-        [tg.btn("📱 فتح المتجر", url=store_url(shop))],
+        [tg.btn("🎨 تخصيص المتجر", callback_data="cust:home"), tg.btn("✏️ الإعدادات", callback_data="settings")],
+        [tg.btn("💳 الاشتراك", callback_data="sub"), tg.btn("📱 فتح المتجر", url=store_url(shop))],
     ]
     return text, tg.kb(rows)
 
@@ -355,10 +355,12 @@ async def prod_view(tg_id, shop, pid):
     text = (f"🛍 <b>{tg.esc(p['name'])}</b>\n"
             f"السعر: {fmt_price(p['price'])} ريال\n"
             + (f"الوصف: {tg.esc(p['description'])}\n" if p["description"] else "")
+            + f"🗂 القسم: {tg.esc((p.get('category') or '').strip() or 'بدون')}\n"
             + f"الحالة: {'فعّال' if p['active'] else 'موقوف'}")
     rows = [
         [tg.btn("✏️ تعديل الاسم", callback_data=f"prod:ename:{p['id']}"), tg.btn("💰 تعديل السعر", callback_data=f"prod:eprice:{p['id']}")],
-        [tg.btn("🖼 تغيير الصورة", callback_data=f"prod:ephoto:{p['id']}"), tg.btn("⏸ إيقاف" if p["active"] else "▶️ تشغيل", callback_data=f"prod:toggle:{p['id']}")],
+        [tg.btn("🗂 تغيير القسم", callback_data=f"prod:ecat:{p['id']}"), tg.btn("🖼 تغيير الصورة", callback_data=f"prod:ephoto:{p['id']}")],
+        [tg.btn("⏸ إيقاف" if p["active"] else "▶️ تشغيل", callback_data=f"prod:toggle:{p['id']}")],
         [tg.btn("🤖 توليد وصف تلقائي", callback_data=f"ai:desc:{p['id']}")],
         [tg.btn("🗑 حذف المنتج", callback_data=f"prod:del:{p['id']}"), tg.btn("⬅️ للمنتجات", callback_data="prod:list:0")],
     ]
@@ -413,8 +415,11 @@ async def prod_desc_step(tg_id, text):
     data = (st["data"] if st else {}) or {}
     if text.strip() not in ("تخطي", "تخطى", "skip", "-"):
         data["description"] = text.strip()[:500]
-    db.set_state(tg_id, "prod_photo", data)
-    await tg.send_message(tg_id, "📷 أرسل صورة المنتج (أو أرسل «تخطي»):")
+    shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    await ask_prod_cat(tg_id, shop, data)
 
 
 async def prod_photo_step(tg_id, msg):
@@ -433,9 +438,10 @@ async def prod_photo_step(tg_id, msg):
     if not shop:
         db.clear_state(tg_id)
         return
-    p = db.ex("""INSERT INTO products(shop_id,name,price,description,photo_file_id,active)
-                VALUES(%s,%s,%s,%s,%s,TRUE) RETURNING *""",
-              (shop["id"], data.get("name", "منتج"), data.get("price", 0), data.get("description", ""), file_id))
+    p = db.ex("""INSERT INTO products(shop_id,name,price,description,category,photo_file_id,active)
+                VALUES(%s,%s,%s,%s,%s,%s,TRUE) RETURNING *""",
+              (shop["id"], data.get("name", "منتج"), data.get("price", 0), data.get("description", ""),
+               data.get("category", "") or "", file_id))
     if file_id:
         await logic.save_product_photo(p["id"], file_id)
     db.clear_state(tg_id)
@@ -995,13 +1001,198 @@ def active_products(shop_id):
     return db.q("SELECT * FROM products WHERE shop_id=%s AND active ORDER BY sort, id", (shop_id,))
 
 
-def shop_categories(prods):
+# ---------------- أقسام المتجر (يديرها صاحب المتجر) ----------------
+
+def shop_cats_list(shop):
+    meta = (shop or {}).get("meta") or {}
+    raw = meta.get("cats") or []
+    out = []
+    if isinstance(raw, list):
+        for c in raw:
+            c = str(c).strip()[:40]
+            if c and c not in out:
+                out.append(c)
+    return out
+
+
+def add_shop_cat(shop_id, name):
+    """يضيف قسماً جديداً لقائمة أقسام المتجر. يرجع الاسم أو None."""
+    name = " ".join((name or "").split())[:40]
+    if len(name) < 2:
+        return None
+    shop = db.get_shop(shop_id)
+    if not shop:
+        return None
+    cats = shop_cats_list(shop)
+    for c in cats:
+        if c.lower() == name.lower():
+            return c
+    if len(cats) >= 30:
+        return None
+    cats.append(name)
+    save_meta(shop_id, cats=cats)
+    return name
+
+
+def shop_categories(prods, shop=None):
     cats = []
+    if shop:
+        present = {(p.get("category") or "").strip() for p in prods}
+        for c in shop_cats_list(shop):
+            if c in present and c not in cats:
+                cats.append(c)
     for p in prods:
         c = (p.get("category") or "").strip()
         if c and c not in cats:
             cats.append(c)
     return cats
+
+
+def cats_screen(shop):
+    cats = shop_cats_list(shop)
+    counts = {}
+    for r in db.q("SELECT category, COUNT(*) AS c FROM products WHERE shop_id=%s GROUP BY category", (shop["id"],)):
+        counts[(r["category"] or "").strip()] = r["c"]
+    lines = [f"🗂 <b>أقسام متجر {tg.esc(shop['name'])}</b>", ""]
+    if cats:
+        lines.append("هذه أقسام متجرك. اضغط على أي قسم لتغيير اسمه أو حذفه:")
+    else:
+        lines.append("ما عندك أقسام بعد. الأقسام تساعد عميلك يلاقي اللي يبيه بسرعة وتظهر في صفحة المتجر.")
+    rows = []
+    for i, c in enumerate(cats):
+        rows.append([tg.btn(f"{c} — {counts.get(c, 0)} منتج", callback_data=f"sc:view:{i}")])
+    sv = cfg.SUGGESTED_CATS.get(shop.get("category") or "other") or []
+    todo = [c for c in sv if c not in cats]
+    if todo:
+        lines.append("")
+        lines.append("💡 أقسام مقترحة لنوع نشاطك، اضغط لإضافتها:")
+        row = []
+        for c in todo[:8]:
+            row.append(tg.btn(f"➕ {c}", callback_data=f"sc:addsv:{sv.index(c)}"))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+    rows.append([tg.btn("➕ قسم جديد", callback_data="sc:new"), tg.btn("🏠 الرئيسية", callback_data="menu:home")])
+    return "\n".join(lines), tg.kb(rows)
+
+
+async def show_cats(tg_id, shop, mid=None):
+    text, markup = cats_screen(shop)
+    if mid:
+        await tg.edit_message(tg_id, mid, text, markup)
+    else:
+        await tg.send_message(tg_id, text, markup)
+
+
+def cat_view_screen(shop, idx):
+    cats = shop_cats_list(shop)
+    if idx < 0 or idx >= len(cats):
+        return None, None
+    c = cats[idx]
+    n = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s AND category=%s", (shop["id"], c))["c"]
+    text = (f"🗂 <b>{tg.esc(c)}</b>\nعدد المنتجات: {n}\n\n"
+            "تقدر تغيّر اسم القسم، أو تحذفه (المنتجات تبقى في المتجر لكن بدون قسم).")
+    rows = [[tg.btn("✏️ إعادة تسمية", callback_data=f"sc:ren:{idx}"), tg.btn("🗑 حذف القسم", callback_data=f"sc:del:{idx}")],
+            [tg.btn("↩️ رجوع للأقسام", callback_data="sc:home")]]
+    return text, tg.kb(rows)
+
+
+async def sc_new_step(tg_id, text, data):
+    shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    name = " ".join((text or "").split())[:40]
+    if len(name) < 2:
+        await tg.send_message(tg_id, "الاسم قصير. اكتب اسماً من حرفين على الأقل:")
+        return
+    if any(c.lower() == name.lower() for c in shop_cats_list(shop)):
+        await tg.send_message(tg_id, "فيه قسم بنفس الاسم أصلاً. اكتب اسماً ثانياً أو اضغط /menu للرجوع:")
+        return
+    got = add_shop_cat(shop["id"], name)
+    if not got:
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "ما قدرت أضيف القسم (الحد 30 قسماً).")
+        await show_cats(tg_id, db.get_shop(shop["id"]))
+        return
+    db.clear_state(tg_id)
+    await tg.send_message(tg_id, f"✅ أُضيف قسم <b>{tg.esc(got)}</b> لمتجرك.\nيظهر في صفحة المتجر، وتقدر تحدد قسم أي منتج من «🛍 المنتجات».")
+    await show_cats(tg_id, db.get_shop(shop["id"]))
+
+
+async def sc_rename_step(tg_id, text, data):
+    shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    cats = shop_cats_list(shop)
+    i = int(data.get("idx") if data.get("idx") is not None else -1)
+    if i < 0 or i >= len(cats):
+        db.clear_state(tg_id)
+        await show_cats(tg_id, shop)
+        return
+    new = " ".join((text or "").split())[:40]
+    if len(new) < 2:
+        await tg.send_message(tg_id, "الاسم قصير. اكتب اسماً من حرفين على الأقل:")
+        return
+    if any(c.lower() == new.lower() and j != i for j, c in enumerate(cats)):
+        await tg.send_message(tg_id, "فيه قسم بنفس الاسم. اكتب اسماً ثانياً:")
+        return
+    old = cats[i]
+    cats[i] = new
+    save_meta(shop["id"], cats=cats)
+    if new != old:
+        db.ex("UPDATE products SET category=%s WHERE shop_id=%s AND category=%s", (new, shop["id"], old))
+    db.clear_state(tg_id)
+    await tg.send_message(tg_id, f"✅ تغيّر اسم القسم من «{tg.esc(old)}» إلى <b>{tg.esc(new)}</b>، ومنتجاته انتقلت معه.")
+    await show_cats(tg_id, db.get_shop(shop["id"]))
+
+
+def prod_cat_kb(shop, prefix="pcat"):
+    cats = shop_cats_list(shop)
+    rows = []
+    row = []
+    for i, c in enumerate(cats):
+        row.append(tg.btn(c, callback_data=f"{prefix}:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([tg.btn("➕ قسم جديد", callback_data=f"{prefix}:new"), tg.btn("بدون قسم", callback_data=f"{prefix}:none")])
+    return tg.kb(rows)
+
+
+async def ask_prod_cat(tg_id, shop, data):
+    db.set_state(tg_id, "prod_cat", data)
+    cats = shop_cats_list(shop)
+    text = "🗂 اختر قسم المنتج:" if cats else "🗂 ما عندك أقسام بعد. أضف قسماً جديداً ليظهر المنتج تحته، أو اختر «بدون قسم»:"
+    await tg.send_message(tg_id, text, prod_cat_kb(shop))
+
+
+async def prod_newcat_step(tg_id, text, data):
+    shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    name = " ".join((text or "").split())[:40]
+    if name in ("بدون قسم", "بدون", "تخطي", "تخطى", "skip", "-"):
+        data["category"] = ""
+        db.set_state(tg_id, "prod_photo", data)
+        await tg.send_message(tg_id, "📷 أرسل صورة المنتج (أو أرسل «تخطي»):")
+        return
+    if len(name) < 2:
+        await tg.send_message(tg_id, "اكتب اسم القسم (حرفين على الأقل)، أو اضغط «بدون قسم»:")
+        return
+    got = add_shop_cat(shop["id"], name)
+    if not got:
+        await tg.send_message(tg_id, "ما قدرت أضيف القسم. جرب اسماً ثانياً:")
+        return
+    data["category"] = got
+    db.set_state(tg_id, "prod_photo", data)
+    await tg.send_message(tg_id, f"✅ أُضيف قسم <b>{tg.esc(got)}</b>.\n📷 أرسل صورة المنتج (أو أرسل «تخطي»):")
 
 
 def get_cart(tg_id, shop_id):
@@ -1082,7 +1273,7 @@ async def tg_shop_home(tg_id, shop):
     cart = get_cart(tg_id, shop["id"])
     cc = sum(cart.values())
     rows = [[tg.btn("🛍 تصفح المنتجات", callback_data=f"s:list:{code}:0")]]
-    cats = shop_categories(prods)
+    cats = shop_categories(prods, shop)
     if cats:
         crow = [tg.btn(f"🗂 {short(c, 16)}", callback_data=f"s:cat:{code}:{i}:0") for i, c in enumerate(cats[:6])]
         for i in range(0, len(crow), 2):
@@ -1104,7 +1295,7 @@ async def tg_shop_home(tg_id, shop):
 async def tg_products_list(tg_id, shop, page=0, cat_idx=None):
     code = shop["code"]
     prods = active_products(shop["id"])
-    cats = shop_categories(prods)
+    cats = shop_categories(prods, shop)
     title = f"🛍 <b>منتجات {tg.esc(shop['name'])}</b>"
     if cat_idx is not None and 0 <= cat_idx < len(cats):
         prods = [x for x in prods if (x.get("category") or "").strip() == cats[cat_idx]]
@@ -1168,7 +1359,7 @@ async def tg_product_card(tg_id, shop, pid):
     back = f"s:list:{code}:0"
     pcat = (p.get("category") or "").strip()
     if pcat:
-        cats_now = shop_categories(active_products(shop["id"]))
+        cats_now = shop_categories(active_products(shop["id"]), shop)
         if pcat in cats_now:
             back = f"s:cat:{code}:{cats_now.index(pcat)}:0"
     rows.append([tg.btn("🔙 رجوع للمنتجات", callback_data=back)])
@@ -1226,8 +1417,7 @@ async def tg_confirm_screen(tg_id, shop, data):
     if coupon:
         cop, disc, cerr = logic.coupon_check(shop, coupon, subtotal)
         if cerr:
-            disc = 0.0
-            data["coupon"] = ""
+            disc = 0.0            data["coupon"] = ""
             coupon = ""
         else:
             coupon = cop["code"]
@@ -1796,8 +1986,9 @@ async def ai_desc_new(tg_id, shop):
         await tg.send_message(tg_id, "ما قدرت أولد وصف الحين. اكتبه يدوياً أو أرسل «تخطي».")
         return
     data["description"] = desc
-    db.set_state(tg_id, "prod_photo", data)
-    await tg.send_message(tg_id, f"📝 <b>الوصف:</b>\n{tg.esc(desc)}\n\n📷 أرسل صورة المنتج (أو أرسل «تخطي»):")
+    shop = db.get_shop(data.get("shop_id")) or shop
+    await tg.send_message(tg_id, f"📝 <b>الوصف:</b>\n{tg.esc(desc)}")
+    await ask_prod_cat(tg_id, shop, data)
 
 
 async def ai_desc_existing(tg_id, shop, pid):
@@ -1827,11 +2018,13 @@ async def send_photo_confirm(tg_id, shop, d):
     text = ("📸 <b>مراجعة المنتج</b>\n\n"
             f"🛍 الاسم: <b>{tg.esc(d.get('name'))}</b>\n"
             f"💰 السعر: {price_txt}\n"
+            f"🗂 القسم: {tg.esc(d.get('category') or 'بدون')}\n"
             f"📝 الوصف: {tg.esc(d.get('description') or 'بدون')}\n\n"
             "تأكد من البيانات ثم اضغط «حفظ المنتج»، أو عدّل أي حقل:")
     rows = [[tg.btn("✅ حفظ المنتج", callback_data="ai:save")],
             [tg.btn("✏️ تعديل الاسم", callback_data="ai:cname"), tg.btn("💰 تعديل السعر", callback_data="ai:cprice")],
-            [tg.btn("📝 تعديل الوصف", callback_data="ai:cdesc"), tg.btn("❌ إلغاء", callback_data="ai:cancel")]]
+            [tg.btn("📝 تعديل الوصف", callback_data="ai:cdesc"), tg.btn("🗂 تغيير القسم", callback_data="ai:ccat")],
+            [tg.btn("❌ إلغاء", callback_data="ai:cancel")]]
     markup = tg.kb(rows)
     if d.get("file_id"):
         res = await tg.send_photo(tg_id, d["file_id"], caption=text, reply_markup=markup)
@@ -1907,9 +2100,10 @@ async def ai_save_draft(tg_id, shop):
     if lim and cnt >= lim:
         await tg.send_message(tg_id, f"وصلت الحد الأعلى للمنتجات ({lim}). ارقِ للباقة المتقدمة من «💳 الاشتراك».")
         return
-    p = db.ex("""INSERT INTO products(shop_id,name,price,description,photo_file_id,active)
-                VALUES(%s,%s,%s,%s,%s,TRUE) RETURNING *""",
-              (shop["id"], d["name"], float(d.get("price") or 0), d.get("description") or "", d.get("file_id") or ""))
+    p = db.ex("""INSERT INTO products(shop_id,name,price,description,category,photo_file_id,active)
+                VALUES(%s,%s,%s,%s,%s,%s,TRUE) RETURNING *""",
+              (shop["id"], d["name"], float(d.get("price") or 0), d.get("description") or "",
+               d.get("category") or "", d.get("file_id") or ""))
     if d.get("file_id"):
         await logic.save_product_photo(p["id"], d["file_id"])
     db.clear_state(tg_id)
@@ -2301,6 +2495,43 @@ async def handle_message(msg):
     if state == "prod_ephoto":
         await prod_edit_photo_step(tg_id, msg)
         return
+    if state == "sc_new" and text:
+        await sc_new_step(tg_id, text, data)
+        return
+    if state == "sc_ren" and text:
+        await sc_rename_step(tg_id, text, data)
+        return
+    if state in ("prod_cat", "prod_newcat") and text:
+        await prod_newcat_step(tg_id, text, data)
+        return
+    if state == "prod_ecat_new" and text:
+        shop2 = db.get_shop(data.get("shop_id")) or shop
+        pid = int(data.get("pid") or 0)
+        if not shop2 or not pid:
+            db.clear_state(tg_id)
+            return
+        got = add_shop_cat(shop2["id"], text)
+        if not got:
+            await tg.send_message(tg_id, "اكتب اسماً من حرفين على الأقل:")
+            return
+        db.ex("UPDATE products SET category=%s WHERE id=%s AND shop_id=%s", (got, pid, shop2["id"]))
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, f"✅ قسم المنتج الآن: <b>{tg.esc(got)}</b>")
+        await prod_view(tg_id, shop2, pid)
+        return
+    if state == "ai_ccat" and text:
+        if not shop:
+            db.clear_state(tg_id)
+            return
+        got = add_shop_cat(shop["id"], text)
+        if not got:
+            await tg.send_message(tg_id, "اكتب اسماً من حرفين على الأقل:")
+            return
+        d2 = dict(data)
+        d2["category"] = got
+        db.set_state(tg_id, "prod_confirm", d2)
+        await send_photo_confirm(tg_id, shop, d2)
+        return
     if state.startswith("cust_"):
         if shop:
             await cust_text_step(tg_id, msg, state[5:])
@@ -2384,6 +2615,181 @@ async def handle_callback(cb):
         if not shop:
             await ack("أنشئ متجرك أولاً")
             return
+        if data == "sc:home":
+            await ack()
+            await show_cats(tg_id, shop, mid)
+            return
+        if data == "sc:new":
+            await ack()
+            db.set_state(tg_id, "sc_new", {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, "✍️ اكتب اسم القسم الجديد (مثل: عطور، مستلزمات رمضان، عروض):")
+            return
+        if data.startswith("sc:view:"):
+            await ack()
+            idx = int(data.split(":")[2])
+            text, markup = cat_view_screen(shop, idx)
+            if not text:
+                await show_cats(tg_id, shop, mid)
+                return
+            await tg.edit_message(tg_id, mid, text, markup)
+            return
+        if data.startswith("sc:ren:"):
+            await ack()
+            idx = int(data.split(":")[2])
+            cats = shop_cats_list(shop)
+            if not (0 <= idx < len(cats)):
+                await show_cats(tg_id, shop, mid)
+                return
+            db.set_state(tg_id, "sc_ren", {"shop_id": shop["id"], "idx": idx})
+            await tg.send_message(tg_id, f"✍️ اكتب الاسم الجديد لقسم «{tg.esc(cats[idx])}»:")
+            return
+        if data.startswith("sc:del:"):
+            await ack()
+            idx = int(data.split(":")[2])
+            cats = shop_cats_list(shop)
+            if not (0 <= idx < len(cats)):
+                await show_cats(tg_id, shop, mid)
+                return
+            text = f"🗑 حذف قسم «{tg.esc(cats[idx])}»؟\nالمنتجات اللي فيه تبقى في المتجر لكن بدون قسم."
+            rows = [[tg.btn("🗑 نعم احذف", callback_data=f"sc:delok:{idx}"), tg.btn("↩️ إلغاء", callback_data="sc:home")]]
+            await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+            return
+        if data.startswith("sc:delok:"):
+            await ack("تم الحذف")
+            idx = int(data.split(":")[2])
+            cats = shop_cats_list(shop)
+            if 0 <= idx < len(cats):
+                name = cats.pop(idx)
+                save_meta(shop["id"], cats=cats)
+                db.ex("UPDATE products SET category='' WHERE shop_id=%s AND category=%s", (shop["id"], name))
+            await show_cats(tg_id, db.get_shop(shop["id"]))
+            return
+        if data.startswith("sc:addsv:"):
+            idx = int(data.split(":")[2])
+            sv = cfg.SUGGESTED_CATS.get(shop.get("category") or "other") or []
+            if 0 <= idx < len(sv):
+                got = add_shop_cat(shop["id"], sv[idx])
+                await ack(f"أُضيف {got}" if got else "")
+            else:
+                await ack()
+            await show_cats(tg_id, db.get_shop(shop["id"]), mid)
+            return
+        if data.startswith("pcat:"):
+            await ack()
+            key = data.split(":")[1]
+            st_ = db.get_state(tg_id)
+            if not st_ or (st_["state"] or "") != "prod_cat":
+                await tg.send_message(tg_id, "انتهت الجلسة، ابدأ من جديد.")
+                return
+            d = dict(st_["data"] or {})
+            if key == "new":
+                db.set_state(tg_id, "prod_newcat", d)
+                await tg.send_message(tg_id, "✍️ اكتب اسم القسم الجديد (مثل: عطور، مستلزمات رمضان):")
+                return
+            if key == "none":
+                d["category"] = ""
+            else:
+                cats = shop_cats_list(shop)
+                try:
+                    d["category"] = cats[int(key)]
+                except Exception:
+                    d["category"] = ""
+            if d.get("category"):
+                add_shop_cat(shop["id"], d["category"])
+            db.set_state(tg_id, "prod_photo", d)
+            await tg.send_message(tg_id, "📷 أرسل صورة المنتج (أو أرسل «تخطي»):")
+            return
+        if data.startswith("prod:ecat:"):
+            await ack()
+            pid = int(data.split(":")[2])
+            p = db.q1("SELECT * FROM products WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
+            if not p:
+                return
+            cats = shop_cats_list(shop)
+            rows = []
+            row = []
+            for i, c in enumerate(cats):
+                mark = "✅ " if c == (p["category"] or "").strip() else ""
+                row.append(tg.btn(mark + c, callback_data=f"epc:{pid}:{i}"))
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([tg.btn("➕ قسم جديد", callback_data=f"epc:{pid}:new"), tg.btn("بدون قسم", callback_data=f"epc:{pid}:none")])
+            rows.append([tg.btn("↩️ رجوع للمنتج", callback_data=f"prod:view:{pid}")])
+            cur = (p["category"] or "").strip() or "بدون"
+            await tg.send_message(tg_id, f"🗂 اختر قسم «{tg.esc(p['name'])}» (الحالي: {tg.esc(cur)}):", tg.kb(rows))
+            return
+        if data.startswith("epc:"):
+            await ack()
+            parts = data.split(":")
+            pid = int(parts[1])
+            key = parts[2]
+            p = db.q1("SELECT * FROM products WHERE id=%s AND shop_id=%s", (pid, shop["id"]))
+            if not p:
+                await tg.send_message(tg_id, "المنتج غير موجود.")
+                return
+            if key == "new":
+                db.set_state(tg_id, "prod_ecat_new", {"shop_id": shop["id"], "pid": pid})
+                await tg.send_message(tg_id, "✍️ اكتب اسم القسم الجديد:")
+                return
+            if key == "none":
+                newc = ""
+            else:
+                cats = shop_cats_list(shop)
+                try:
+                    newc = cats[int(key)]
+                except Exception:
+                    newc = ""
+            db.ex("UPDATE products SET category=%s WHERE id=%s AND shop_id=%s", (newc, pid, shop["id"]))
+            await tg.send_message(tg_id, f"✅ قسم المنتج الآن: {tg.esc(newc or 'بدون قسم')}")
+            await prod_view(tg_id, shop, pid)
+            return
+        if data == "ai:ccat":
+            await ack()
+            st_ = db.get_state(tg_id)
+            if not st_ or (st_["state"] or "") != "prod_confirm":
+                await tg.send_message(tg_id, "انتهت الجلسة، ابدأ من جديد.")
+                return
+            cats = shop_cats_list(shop)
+            rows = []
+            row = []
+            for i, c in enumerate(cats):
+                row.append(tg.btn(c, callback_data=f"acat:{i}"))
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([tg.btn("➕ قسم جديد", callback_data="acat:new"), tg.btn("بدون قسم", callback_data="acat:none")])
+            await tg.send_message(tg_id, "🗂 اختر قسم المنتج:", tg.kb(rows))
+            return
+        if data.startswith("acat:"):
+            await ack()
+            key = data.split(":")[1]
+            st_ = db.get_state(tg_id)
+            if not st_ or (st_["state"] or "") != "prod_confirm":
+                await tg.send_message(tg_id, "انتهت الجلسة، ابدأ من جديد.")
+                return
+            d = dict(st_["data"] or {})
+            if key == "new":
+                db.set_state(tg_id, "ai_ccat", d)
+                await tg.send_message(tg_id, "✍️ اكتب اسم القسم الجديد:")
+                return
+            if key == "none":
+                d["category"] = ""
+            else:
+                cats = shop_cats_list(shop)
+                try:
+                    d["category"] = cats[int(key)]
+                except Exception:
+                    d["category"] = ""
+            if d.get("category"):
+                add_shop_cat(shop["id"], d["category"])
+            db.set_state(tg_id, "prod_confirm", d)
+            await send_photo_confirm(tg_id, shop, d)
+            return
         if data == "ai:menu":
             await ack()
             await show_ai_menu(tg_id, shop, mid)
@@ -2427,8 +2833,7 @@ async def handle_callback(cb):
             return
         if data == "cup:new":
             await ack()
-            db.set_state(tg_id, "coupon_code", {"shop_id": shop["id"]})
-            await tg.send_message(tg_id, "🎟 اكتب كود الكوبون (أحرف وأرقام إنجليزية، مثل SALE10) أو أرسل «تلقائي» ليولده لك:")
+            db.set_state(tg_id, "coupon_code", {"shop_id": shop["id"]})            await tg.send_message(tg_id, "🎟 اكتب كود الكوبون (أحرف وأرقام إنجليزية، مثل SALE10) أو أرسل «تلقائي» ليولده لك:")
             return
         if data.startswith("cup:toggle:"):
             await ack()
