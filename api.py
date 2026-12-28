@@ -225,8 +225,23 @@ async def admin_overview(request: Request):
     if not check_admin(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     shops = db.q("SELECT * FROM shops ORDER BY id DESC")
+    now = datetime.now(timezone.utc)
+    aden_today = now.astimezone(bot.ADEN).date()
+    day_start = datetime(aden_today.year, aden_today.month, aden_today.day, tzinfo=bot.ADEN)
+    soon_limit = now + timedelta(days=3)
+    try:
+        tday = db.q1("SELECT COUNT(*) AS c, COALESCE(SUM(total),0) AS s FROM orders WHERE created_at >= %s", (day_start,))
+        vday = db.q1("SELECT COALESCE(SUM(count),0) AS c FROM shop_visits WHERE day=%s", (aden_today,))
+        vmap = {r["shop_id"]: r for r in db.q("SELECT shop_id, COALESCE(SUM(count),0) AS total, COALESCE(SUM(CASE WHEN day=%s THEN count ELSE 0 END),0) AS today FROM shop_visits GROUP BY shop_id", (aden_today,))}
+        rmap = {r["shop_id"]: r for r in db.q("SELECT shop_id, COUNT(*) AS c, AVG(stars)::float AS a FROM ratings GROUP BY shop_id")}
+    except Exception:
+        log.exception("admin overview stats failed")
+        tday, vday, vmap, rmap = {"c": 0, "s": 0}, {"c": 0}, {}, {}
     out = []
-    totals = {"shops": len(shops), "active": 0, "trial": 0, "orders": 0, "pending_payments": 0}
+    totals = {"shops": len(shops), "active": 0, "trial": 0, "expired": 0, "orders": 0,
+              "orders_new": 0, "ending_soon": 0, "pending_payments": 0,
+              "orders_today": int(tday["c"] or 0), "orders_today_value": float(tday["s"] or 0),
+              "visits_today": int(vday["c"] or 0)}
     for s in shops:
         pc = db.q1("SELECT COUNT(*) AS c FROM products WHERE shop_id=%s", (s["id"],))["c"]
         oc = db.q1("SELECT COUNT(*) AS c FROM orders WHERE shop_id=%s", (s["id"],))["c"]
@@ -235,7 +250,15 @@ async def admin_overview(request: Request):
             totals["active"] += 1
         if s["status"] == "trial":
             totals["trial"] += 1
+        if s["status"] == "expired":
+            totals["expired"] += 1
         totals["orders"] += oc
+        totals["orders_new"] += on
+        ending_soon = bool(s["status"] == "trial" and s["trial_ends_at"] and now < s["trial_ends_at"] <= soon_limit)
+        if ending_soon:
+            totals["ending_soon"] += 1
+        vr = vmap.get(s["id"]) or {}
+        rr = rmap.get(s["id"]) or {}
         out.append({
             "id": s["id"], "code": s["code"], "name": s["name"],
             "category": cfg.CATEGORIES.get(s["category"], s["category"]),
@@ -248,6 +271,11 @@ async def admin_overview(request: Request):
             "open": db.shop_open(s),
             "points": int(s.get("points") or 0),
             "referred_by": s.get("referred_by"),
+            "ending_soon": ending_soon,
+            "visits_total": int(vr.get("total") or 0),
+            "visits_today": int(vr.get("today") or 0),
+            "rating_avg": round(float(rr.get("a") or 0), 1),
+            "rating_count": int(rr.get("c") or 0),
         })
     pays = db.q("""SELECT p.*, s.name AS shop_name, s.code AS shop_code, s.owner_tg
                    FROM payments p LEFT JOIN shops s ON s.id=p.shop_id
@@ -326,6 +354,31 @@ async def admin_shop(request: Request):
         base = max(now, shop["plan_expires_at"] or now)
         db.ex("UPDATE shops SET plan = CASE WHEN plan='trial' THEN 'basic' ELSE plan END, status='active', plan_expires_at=%s, max_products=100 WHERE id=%s",
               (base + timedelta(days=30), sid))
+    elif action == "activate":
+        now = datetime.now(timezone.utc)
+        plan = "basic" if shop["plan"] == "trial" else shop["plan"]
+        exp = shop["plan_expires_at"] if (shop["plan_expires_at"] and shop["plan_expires_at"] > now) else now + timedelta(days=30)
+        db.ex("UPDATE shops SET plan=%s, status='active', plan_expires_at=%s, max_products=100 WHERE id=%s",
+              (plan, exp, sid))
+    elif action == "remind":
+        if not shop.get("owner_tg"):
+            return JSONResponse({"error": "صاحب المتجر ما عنده حساب تلغرام مسجّل"}, status_code=400)
+        name = shop["name"] or "متجرك"
+        if shop["status"] == "trial" and shop["trial_ends_at"]:
+            d = shop["trial_ends_at"].astimezone(bot.ADEN)
+            when = d.strftime("%Y-%m-%d")
+            text = (f"⏳ تجربة <b>{tg.esc(name)}</b> في بوت المتاجر اليمنية راح تنتهي في {when}.\n"
+                    "جدّد اشتراكك من زر «💳 الاشتراك» في لوحة متجرك عشان متجرك يكمل ويستقبل طلبات.")
+        elif shop["status"] == "expired" or not db.shop_open(shop):
+            text = (f"⚠️ <b>{tg.esc(name)}</b>: اشتراك متجرك منتهي أو متوقف حالياً.\n"
+                    "جدّده من زر «💳 الاشتراك» في لوحة متجرك عشان يرجع يظهر للعملاء.")
+        else:
+            text = (f"📣 <b>{tg.esc(name)}</b>: متجرك شغال ✅\n"
+                    "نذكّرك تراجع منتجاتك وأسعارها، وتنشر رابط متجرك لعملائك.")
+        r = await tg.send_message(int(shop["owner_tg"]), text)
+        if not (r or {}).get("ok"):
+            return JSONResponse({"error": "تعذّر إرسال الرسالة للبوت، جرّب ثاني"}, status_code=502)
+        return {"ok": True, "sent": True}
     else:
         return JSONResponse({"error": "bad action"}, status_code=400)
     return {"ok": True}
