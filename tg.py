@@ -79,13 +79,15 @@ async def answer_cb(cb_id, text="", alert=False):
     return await api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:200], "show_alert": alert})
 
 
-async def send_photo(chat_id, photo, caption="", reply_markup=None):
+async def send_photo(chat_id, photo, caption="", reply_markup=None, mime=None):
     data = {"chat_id": chat_id, "caption": caption[:1024], "parse_mode": "HTML"}
     m = _mk(reply_markup)
     if m:
         data["reply_markup"] = m
     if isinstance(photo, (bytes, bytearray)):
-        return await api("sendPhoto", data, files={"photo": ("photo.png", bytes(photo), "image/png")}, timeout=120)
+        mime = mime or "image/jpeg"
+        ext = "png" if "png" in mime else ("webp" if "webp" in mime else "jpg")
+        return await api("sendPhoto", data, files={"photo": (f"photo.{ext}", bytes(photo), mime)}, timeout=120)
     data["photo"] = photo
     return await api("sendPhoto", data)
 
