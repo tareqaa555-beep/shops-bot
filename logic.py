@@ -34,18 +34,23 @@ def shop_public(shop):
     open_ = db.shop_open(shop)
     products = []
     if open_:
-        rows = db.q("""SELECT p.id, p.name, p.price, p.description, p.category,
+        rows = db.q("""SELECT p.id, p.name, p.price, p.description, p.category, p.photo_file_id,
                               (ph.product_id IS NOT NULL) AS has_photo
                        FROM products p LEFT JOIN product_photos ph ON ph.product_id = p.id
                        WHERE p.shop_id=%s AND p.active ORDER BY p.sort, p.id""", (shop["id"],))
         for r in rows:
+            photo = ""
+            if r["has_photo"]:
+                photo = f"/img/{r['id']}"
+            elif (r["photo_file_id"] or "").startswith("static:"):
+                photo = "/static/" + r["photo_file_id"][7:]
             products.append({
                 "id": r["id"],
                 "name": r["name"],
                 "price": float(r["price"] or 0),
                 "description": r["description"] or "",
                 "category": r["category"] or "",
-                "photo": f"/img/{r['id']}" if r["has_photo"] else "",
+                "photo": photo,
             })
     return {
         "code": shop["code"],
