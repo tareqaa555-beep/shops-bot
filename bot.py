@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -82,8 +83,9 @@ def dashboard(tg_id, shop):
         [tg.btn("🛍 المنتجات", callback_data="prod:list:0"), tg.btn(f"🧾 الطلبات ({new_orders})", callback_data="orders:list:0")],
         [tg.btn("➕ إضافة منتج", callback_data="prod:add"), tg.btn("🔗 رابط المتجر و QR", callback_data="link")],
         [tg.btn("🤖 مساعد الذكاء", callback_data="ai:menu"), tg.btn(f"🎁 الإحالة والنقاط ({pts})", callback_data="ref:home")],
-        [tg.btn("🎨 تخصيص المتجر", callback_data="cust:home"), tg.btn("✏️ الإعدادات", callback_data="settings")],
-        [tg.btn("💳 الاشتراك", callback_data="sub"), tg.btn("📱 فتح المتجر", url=store_url(shop))],
+        [tg.btn("🎟 كوبونات الخصم", callback_data="cup:list"), tg.btn("🎨 تخصيص المتجر", callback_data="cust:home")],
+        [tg.btn("✏️ الإعدادات", callback_data="settings"), tg.btn("💳 الاشتراك", callback_data="sub")],
+        [tg.btn("📱 فتح المتجر", url=store_url(shop))],
     ]
     return text, tg.kb(rows)
 
@@ -522,6 +524,231 @@ async def prod_edit_photo_step(tg_id, msg):
     await prod_view(tg_id, shop, pid)
 
 
+# ---------------- coupons ----------------
+
+async def show_coupons(tg_id, shop, mid=None):
+    rows_db = db.q("SELECT * FROM coupons WHERE shop_id=%s ORDER BY id DESC LIMIT 30", (shop["id"],))
+    lines = ["🎟 <b>كوبونات الخصم</b>", ""]
+    if not rows_db:
+        lines.append("ما عندك كوبونات بعد. أنشئ كوبوناً لتعطي عملاءك خصماً — العميل يكتب الكود في السلة أو عند تأكيد الطلب ويحصله.")
+    rows = []
+    for c in rows_db:
+        icon = "✅" if c["active"] else "⏸"
+        uses = f"{c['used']}/{c['max_uses']}" if c["max_uses"] else f"{c['used']}"
+        min_t = f" — من {fmt_price(c['min_total'])} ريال" if float(c["min_total"] or 0) else ""
+        lines.append(f"{icon} <code>{tg.esc(c['code'])}</code> — خصم {logic.coupon_label(c)}{min_t} — استخدام: {uses}")
+        rows.append([tg.btn(("⏸ إيقاف " if c["active"] else "▶️ تفعيل ") + c["code"], callback_data=f"cup:toggle:{c['id']}"),
+                     tg.btn("🗑 حذف", callback_data=f"cup:del:{c['id']}")])
+    rows.append([tg.btn("➕ كوبون جديد", callback_data="cup:new")])
+    rows.append([tg.btn("🏠 الرئيسية", callback_data="menu:home")])
+    text = "\n".join(lines)
+    if mid:
+        res = await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, text, tg.kb(rows))
+
+
+def _gen_coupon_code(shop_id):
+    import secrets as _s
+    for _ in range(20):
+        c = "".join(_s.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(6))
+        if not db.q1("SELECT 1 AS x FROM coupons WHERE shop_id=%s AND code=%s", (shop_id, c)):
+            return c
+    return _s.token_hex(3).upper()
+
+
+async def coupon_code_step(tg_id, shop, text):
+    raw = text.strip()
+    if raw in ("تلقائي", "تلقائى", "auto", "Auto", "AUTO"):
+        code = _gen_coupon_code(shop["id"])
+    else:
+        code = re.sub(r"[^A-Za-z0-9]", "", raw).upper()[:16]
+        if len(code) < 3:
+            await tg.send_message(tg_id, "الكود قصير. اكتب 3 أحرف/أرقام على الأقل (مثل SALE10) أو أرسل «تلقائي»:")
+            return
+        if db.q1("SELECT 1 AS x FROM coupons WHERE shop_id=%s AND code=%s", (shop["id"], code)):
+            await tg.send_message(tg_id, "هذا الكود موجود عندك من قبل. اكتب كوداً ثانياً:")
+            return
+    db.set_state(tg_id, "coupon_value", {"shop_id": shop["id"], "code": code})
+    await tg.send_message(tg_id, f"الكود: <code>{tg.esc(code)}</code>\n\n💰 اكتب قيمة الخصم: «10%» لخصم نسبة، أو «500» لخصم مبلغ ثابت بالريال:")
+
+
+async def coupon_value_step(tg_id, shop, text):
+    st = db.get_state(tg_id)
+    data = dict((st["data"] if st else {}) or {})
+    t = text.strip().replace("٪", "%").replace("ريال", "").replace(" ", "")
+    kind = "amt"
+    if t.endswith("%"):
+        kind = "pct"
+        t = t[:-1]
+    try:
+        v = float(t.replace(",", ""))
+    except Exception:
+        v = 0
+    if v <= 0 or (kind == "pct" and v > 90):
+        await tg.send_message(tg_id, "القيمة غير صحيحة. اكتب «10%» لنسبة (حتى 90%) أو مبلغاً مثل 500:")
+        return
+    data["kind"] = kind
+    data["value"] = round(v, 2)
+    db.set_state(tg_id, "coupon_min", data)
+    await tg.send_message(tg_id, "🛒 أقل قيمة للطلب ليعمل الكوبون؟ (اكتب 0 = بدون حد أدنى):")
+
+
+async def coupon_min_step(tg_id, shop, text):
+    st = db.get_state(tg_id)
+    data = dict((st["data"] if st else {}) or {})
+    try:
+        m = float(text.strip().replace(",", "").replace("ريال", "").strip() or "0")
+    except Exception:
+        m = -1
+    if m < 0:
+        await tg.send_message(tg_id, "اكتب رقماً (0 = بدون حد أدنى):")
+        return
+    db.ex("""INSERT INTO coupons(shop_id, code, kind, value, min_total) VALUES(%s,%s,%s,%s,%s)""",
+          (shop["id"], data["code"], data.get("kind") or "amt", float(data.get("value") or 0), m))
+    db.clear_state(tg_id)
+    await tg.send_message(tg_id, f"✅ تم إنشاء كوبون <code>{tg.esc(data['code'])}</code>. العميل يكتبه في السلة عند الطلب.")
+    await show_coupons(tg_id, db.get_shop(shop["id"]))
+
+
+# ---------------- ratings ----------------
+
+def stars_str(n):
+    n = max(0, min(5, int(n or 0)))
+    return "⭐" * n + "☆" * (5 - n)
+
+
+def rating_kb(code):
+    return tg.kb([[tg.btn("1⭐", callback_data=f"rt:{code}:1"), tg.btn("2⭐", callback_data=f"rt:{code}:2"),
+                   tg.btn("3⭐", callback_data=f"rt:{code}:3"), tg.btn("4⭐", callback_data=f"rt:{code}:4"),
+                   tg.btn("5⭐", callback_data=f"rt:{code}:5")]])
+
+
+async def send_rating_request_to_customer(order, shop):
+    if not order.get("customer_tg"):
+        return
+    text = (f"🎉 <b>تم تسليم طلبك #{order['code']}</b> من {tg.esc(shop['name'])}.\n\n"
+            "قيّم تجربتك من 1 إلى 5 نجوم 🌟")
+    try:
+        await tg.send_message(int(order["customer_tg"]), text, rating_kb(order["code"]))
+    except Exception:
+        log.exception("rating request failed")
+
+
+async def handle_rate_cb(cb, data):
+    tg_id = cb["from"]["id"]
+    mid = (cb.get("message") or {}).get("message_id")
+    parts = data.split(":")
+    code = parts[1] if len(parts) > 1 else ""
+    try:
+        stars = int(parts[2])
+    except Exception:
+        stars = 0
+    await tg.answer_cb(cb["id"], "شكراً! 🌟")
+    o = db.q1("SELECT * FROM orders WHERE code=%s", (code,))
+    if not o or stars < 1 or stars > 5:
+        return
+    if o["status"] != "delivered":
+        await tg.send_message(tg_id, "التقييم يتاح بعد تسليم الطلب.")
+        return
+    db.ex("""INSERT INTO ratings(shop_id, order_id, stars, comment) VALUES(%s,%s,%s,'')
+             ON CONFLICT (order_id) DO UPDATE SET stars=EXCLUDED.stars""", (o["shop_id"], o["id"], stars))
+    shop = db.get_shop(o["shop_id"])
+    txt = f"شكراً لتقييمك {stars_str(stars)} ({stars}/5)\nنورت {tg.esc(shop['name'] if shop else '')} 🌟"
+    kb = tg.kb([[tg.btn("✍️ اكتب رأياً", callback_data=f"rtc:{code}")]])
+    if mid:
+        res = await tg.edit_message(tg_id, mid, txt, kb)
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, txt, kb)
+
+
+async def handle_rate_comment(tg_id, text, data):
+    code = data.get("code") or ""
+    db.clear_state(tg_id)
+    o = db.q1("SELECT * FROM orders WHERE code=%s", (code,))
+    if not o:
+        await tg.send_message(tg_id, "شكراً!")
+        return
+    db.ex("UPDATE ratings SET comment=%s WHERE order_id=%s", (text.strip()[:300], o["id"]))
+    await tg.send_message(tg_id, "✅ شكراً على رأيك! رأيك يساعد أصحاب المتاجر الآخرين.")
+
+
+# ---------------- broadcast ----------------
+
+async def send_ad_post(tg_id, shop, txt):
+    meta = dict(shop.get("meta") or {})
+    meta["last_ad"] = txt[:4000]
+    db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), shop["id"]))
+    share_url = f"https://t.me/share/url?url={quote(store_url(shop), safe='')}&text={quote(txt, safe='')}"
+    n = len(logic.broadcast_targets(shop["id"]))
+    rows = [[tg.btn("📤 مشاركة المنشور", url=share_url)]]
+    if n:
+        rows.append([tg.btn(f"📣 إرسال إشعار لعملائك ({n})", callback_data="ai:bcast")])
+    rows.append([tg.btn("🏠 الرئيسية", callback_data="menu:home")])
+    await tg.send_message(tg_id, f"📢 <b>منشورك جاهز:</b>\n\n{tg.esc(txt)}", tg.kb(rows))
+
+
+async def ai_bcast_confirm(tg_id, shop, mid=None):
+    txt = (shop.get("meta") or {}).get("last_ad") or ""
+    if not txt:
+        await tg.send_message(tg_id, "ولّد منشوراً أولاً من «📢 منشور إعلاني» ثم أرسله لعملائك.",
+                              tg.kb([[tg.btn("📢 منشور إعلاني", callback_data="ai:ad")], [tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+        return
+    targets = logic.broadcast_targets(shop["id"])
+    if not targets:
+        await tg.send_message(tg_id, "ما عندك عملاء طلبوا منك على تلغرام بعد. أول ما يطلب أحد تقدر ترسل له إشعار العرض.",
+                              tg.kb([[tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+        return
+    warn = ""
+    last = (shop.get("meta") or {}).get("bcast_at")
+    if last:
+        try:
+            la = datetime.fromisoformat(last)
+            if la.tzinfo is None:
+                la = la.replace(tzinfo=timezone.utc)
+            days_ago = (now_utc() - la).days
+            if days_ago < 7:
+                warn = "⚠️ آخر إشعار أرسلته لعملائك قبل أقل من أسبوع، ما يفضل تكرر بسرعة.\n\n"
+        except Exception:
+            pass
+    text = (f"📣 <b>إشعار عرض للعملاء</b>\n\n{warn}سيوصل هذا المنشور إلى <b>{len(targets)}</b> عميل طلبوا منك سابقاً عبر تلغرام:\n\n{tg.esc(txt[:600])}")
+    rows = [[tg.btn("📤 إرسال الآن", callback_data="ai:bcast:go")], [tg.btn("❌ إلغاء", callback_data="menu:home")]]
+    if mid:
+        res = await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+        if res and res.get("ok"):
+            return
+    await tg.send_message(tg_id, text, tg.kb(rows))
+
+
+async def ai_bcast_go(tg_id, shop):
+    txt = (shop.get("meta") or {}).get("last_ad") or ""
+    targets = logic.broadcast_targets(shop["id"])
+    if not txt or not targets:
+        await tg.send_message(tg_id, "ما في عملاء أو منشور للإرسال.")
+        return
+    await tg.send_message(tg_id, f"⏳ جاري إرسال الإشعار لـ {len(targets)} عميل...")
+    sent = failed = 0
+    for cid in targets:
+        try:
+            res = await tg.send_message(int(cid),
+                                        f"📢 <b>عرض من {tg.esc(shop['name'])}</b>\n\n{tg.esc(txt)}",
+                                        tg.kb([[tg.btn("🛍 تصفح المتجر", callback_data=f"s:home:{shop['code']}")]]))
+            if res and res.get("ok"):
+                sent += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+    meta = dict(shop.get("meta") or {})
+    meta["bcast_at"] = now_utc().isoformat()
+    db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), shop["id"]))
+    await tg.send_message(tg_id, f"✅ وصل الإشعار لـ {sent} عميل." + (f" (تعذر الوصول لـ {failed})" if failed else ""),
+                          tg.kb([[tg.btn("🏠 الرئيسية", callback_data="menu:home")]]))
+
+
 # ---------------- orders ----------------
 
 async def orders_list(tg_id, shop, page=0):
@@ -569,7 +796,7 @@ def order_text(o, shop_name=""):
     return "\n".join(lines)
 
 
-def order_buttons(o):
+def order_buttons(o, shop=None):
     st = o["status"]
     btns = []
     if st != "processing":
@@ -579,6 +806,11 @@ def order_buttons(o):
     if st != "cancelled":
         btns.append(tg.btn("❌ إلغاء", callback_data=f"order:st:{o['id']}:cancelled"))
     rows = [btns[:2], btns[2:]] if len(btns) > 2 else ([btns] if btns else [])
+    if shop is None:
+        shop = db.get_shop(o["shop_id"])
+    wa = logic.wa_customer_link(shop, o) if shop else ""
+    if wa:
+        rows.append([tg.btn("💬 راسل العميل بواتساب", url=wa)])
     return tg.kb([r for r in rows if r])
 
 
@@ -586,7 +818,7 @@ async def notify_owner_new_order(shop, order, customer_tg=None):
     if not shop.get("owner_tg"):
         return
     text = "🛒 <b>طلب جديد!</b>\n\n" + order_text(order)
-    await tg.send_message(shop["owner_tg"], text, order_buttons(order))
+    await tg.send_message(shop["owner_tg"], text, order_buttons(order, shop))
 
 
 # ---------------- subscription ----------------
@@ -842,6 +1074,9 @@ async def tg_shop_home(tg_id, shop):
         lines.append(f"📢 {tg.esc(p['announcement'])}")
     if p["hours"]:
         lines.append(f"🕒 {tg.esc(p['hours'])}")
+    rt = logic.shop_rating(shop["id"])
+    if rt["count"]:
+        lines.append(f"⭐ {rt['avg']} من 5 ({rt['count']} تقييم)")
     prods = active_products(shop["id"])
     lines.append(f"\n🛍 {len(prods)} منتج — تصفح واطلب مباشرة من هنا 👇")
     cart = get_cart(tg_id, shop["id"])
@@ -985,6 +1220,21 @@ async def tg_confirm_screen(tg_id, shop, data):
     if not lines_db:
         await tg.send_message(tg_id, "سلتك فاضية.", tg.kb([[tg.btn("🛍 تصفح المنتجات", callback_data=f"s:list:{code}:0")]]))
         return
+    coupon = (data.get("coupon") or "").strip().upper()
+    disc = 0.0
+    cerr = None
+    if coupon:
+        cop, disc, cerr = logic.coupon_check(shop, coupon, subtotal)
+        if cerr:
+            disc = 0.0
+            data["coupon"] = ""
+            coupon = ""
+        else:
+            coupon = cop["code"]
+            data["coupon"] = coupon
+            total = round(max(0.0, subtotal - disc + fee), 2)
+    data["step"] = "confirm"
+    db.set_state(tg_id, "buy_confirm", data)
     text = [f"🧾 <b>تأكيد الطلب — {tg.esc(shop['name'])}</b>", "",
             f"👤 {tg.esc(data.get('name', ''))}", f"📞 {tg.esc(data.get('phone', ''))}"]
     if data.get("address"):
@@ -996,9 +1246,15 @@ async def tg_confirm_screen(tg_id, shop, data):
         text.append(f"• {l['qty']}× {tg.esc(l['name'])} — {fmt_price(l['line_total'])} ريال")
     if fee > 0:
         text.append(f"🚚 رسوم التوصيل: {fmt_price(fee)} ريال")
+    if disc > 0:
+        text.append(f"🎟 خصم كوبون {coupon}: -{fmt_price(disc)} ريال")
+    elif cerr:
+        text.append(f"⚠️ {tg.esc(cerr)}")
     text.append(f"<b>الإجمالي: {fmt_price(total)} ريال</b>")
     rows = [[tg.btn("✅ تأكيد الطلب", callback_data=f"s:confirm:{code}")],
-            [tg.btn("✏️ تعديل العنوان", callback_data=f"s:edit:{code}"), tg.btn("❌ إلغاء", callback_data=f"s:cancel:{code}")]]
+            [tg.btn("🎟 تغيير كود الخصم" if coupon else "🎟 عندي كود خصم", callback_data=f"s:coupon:{code}"),
+             tg.btn("✏️ تعديل العنوان", callback_data=f"s:edit:{code}")],
+            [tg.btn("❌ إلغاء", callback_data=f"s:cancel:{code}")]]
     await tg.send_message(tg_id, "\n".join(text), tg.kb(rows))
 
 
@@ -1162,6 +1418,17 @@ async def handle_store_cb(cb, data):
             await fresh()
             await tg.send_message(tg_id, "✍️ اكتب اسمك:")
             return
+        if act == "coupon":
+            st = db.get_state(tg_id)
+            sd = dict((st["data"] if st else {}) or {})
+            if not sd or sd.get("shop_id") != sid or sd.get("step") != "confirm":
+                await ack("ابدأ الطلب من جديد", alert=True)
+                return
+            db.set_state(tg_id, "buy_coupon", sd)
+            await ack()
+            await fresh()
+            await tg.send_message(tg_id, "🎟 اكتب كود الخصم (مثل SALE10):")
+            return
         if act == "edit":
             st = db.get_state(tg_id)
             sd = dict((st["data"] if st else {}) or {})
@@ -1189,6 +1456,7 @@ async def handle_store_cb(cb, data):
             cart = get_cart(tg_id, sid)
             payload = {"name": sd.get("name", ""), "phone": sd.get("phone", ""),
                        "address": sd.get("address", ""), "note": sd.get("note", ""),
+                       "tg_id": tg_id, "coupon": sd.get("coupon") or "",
                        "items": [{"id": pid, "qty": q} for pid, q in cart.items()]}
             order, err = logic.create_order(shop, payload)
             if err:
@@ -1225,9 +1493,17 @@ async def handle_store_cb(cb, data):
                     f"الحالة: {stats.get(o['status'], cfg.ORDER_STATUS.get(o['status'], o['status']))}\n"
                     f"الإجمالي: <b>{fmt_price(o['total'])} ريال</b>\n"
                     f"من: {tg.esc(shop['name'])}")
-            await tg.send_message(tg_id, text, tg.kb([
-                [tg.btn("🔄 تحديث الحالة", callback_data=f"s:track:{code}:{o['code']}")],
-                [tg.btn("🔙 المتجر", callback_data=f"s:home:{code}")]]))
+            trows = []
+            if o["status"] == "delivered":
+                rated = db.q1("SELECT stars FROM ratings WHERE order_id=%s", (o["id"],))
+                if rated:
+                    text += f"\nتقييمك: {stars_str(rated['stars'])}"
+                else:
+                    text += "\n\n🌟 قيّم تجربتك:"
+                    trows.append([tg.btn(f"{i}⭐", callback_data=f"rt:{o['code']}:{i}") for i in range(1, 6)])
+            trows.append([tg.btn("🔄 تحديث الحالة", callback_data=f"s:track:{code}:{o['code']}")])
+            trows.append([tg.btn("🔙 المتجر", callback_data=f"s:home:{code}")])
+            await tg.send_message(tg_id, text, tg.kb(trows))
             return
         await ack()
     except Exception:
@@ -1460,6 +1736,7 @@ def report_numbers_text(st):
         names = "، ".join(st["stagnant"][:5])
         lines.append(f"🐌 بدون مبيعات ({st['stagnant_count']}): {names}")
     lines.append(f"🛍 المنتجات النشطة: {st['products']}")
+    lines.append(f"👥 زوار المتجر خلال {st['days']} يوم: {st.get('visitors', 0)} (يومياً ~{st.get('visitors_daily', 0)})")
     return "\n".join(lines)
 
 
@@ -1925,6 +2202,37 @@ async def handle_message(msg):
     if state == "shop_ask" and text:
         await shop_ask_answer(tg_id, text, data)
         return
+    if state == "buy_coupon" and text:
+        shop2 = db.get_shop(data.get("shop_id"))
+        if not shop2:
+            db.clear_state(tg_id)
+            return
+        cart = get_cart(tg_id, shop2["id"])
+        lines_db, subtotal, fee, total, mino = cart_totals(shop2, cart)
+        cop, disc, cerr = logic.coupon_check(shop2, text, subtotal)
+        if cerr:
+            await tg.send_message(tg_id, f"⚠️ {cerr}\nاكتب كوداً ثانياً:")
+            return
+        data["coupon"] = cop["code"]
+        db.set_state(tg_id, "buy_confirm", data)
+        await tg.send_message(tg_id, f"✅ تم تطبيق كوبون {cop['code']} — خصم {fmt_price(disc)} ريال.")
+        await tg_confirm_screen(tg_id, shop2, data)
+        return
+    if state == "rate_note" and text:
+        await handle_rate_comment(tg_id, text, data)
+        return
+    if state in ("coupon_code", "coupon_value", "coupon_min") and text:
+        shop2 = db.get_shop(data.get("shop_id")) or shop
+        if not shop2:
+            db.clear_state(tg_id)
+            return
+        if state == "coupon_code":
+            await coupon_code_step(tg_id, shop2, text)
+        elif state == "coupon_value":
+            await coupon_value_step(tg_id, shop2, text)
+        else:
+            await coupon_min_step(tg_id, shop2, text)
+        return
     if state in ("ai_cname", "ai_cprice", "ai_cdesc") and text:
         await ai_draft_edit(tg_id, text, state[3:])
         return
@@ -2065,6 +2373,14 @@ async def handle_callback(cb):
         if data.startswith("s:"):
             await handle_store_cb(cb, data)
             return
+        if data.startswith("rt:"):
+            await handle_rate_cb(cb, data)
+            return
+        if data.startswith("rtc:"):
+            await ack()
+            db.set_state(tg_id, "rate_note", {"code": data.split(":")[1]})
+            await tg.send_message(tg_id, "✍️ اكتب رأيك بكلمات قليلة عن تجربتك:")
+            return
         if not shop:
             await ack("أنشئ متجرك أولاً")
             return
@@ -2096,6 +2412,35 @@ async def handle_callback(cb):
         if data == "ai:report":
             await ack()
             await ai_send_report(tg_id, shop)
+            return
+        if data == "ai:bcast":
+            await ack()
+            await ai_bcast_confirm(tg_id, shop, mid)
+            return
+        if data == "ai:bcast:go":
+            await ack()
+            await ai_bcast_go(tg_id, shop)
+            return
+        if data == "cup:list":
+            await ack()
+            await show_coupons(tg_id, shop, mid)
+            return
+        if data == "cup:new":
+            await ack()
+            db.set_state(tg_id, "coupon_code", {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, "🎟 اكتب كود الكوبون (أحرف وأرقام إنجليزية، مثل SALE10) أو أرسل «تلقائي» ليولده لك:")
+            return
+        if data.startswith("cup:toggle:"):
+            await ack()
+            cid = int(data.split(":")[2])
+            db.ex("UPDATE coupons SET active = NOT active WHERE id=%s AND shop_id=%s", (cid, shop["id"]))
+            await show_coupons(tg_id, shop, mid)
+            return
+        if data.startswith("cup:del:"):
+            await ack()
+            cid = int(data.split(":")[2])
+            db.ex("DELETE FROM coupons WHERE id=%s AND shop_id=%s", (cid, shop["id"]))
+            await show_coupons(tg_id, shop)
             return
         if data == "ai:descnew":
             await ack()
@@ -2196,7 +2541,7 @@ async def handle_callback(cb):
             oid = int(data.split(":")[2])
             o = db.q1("SELECT * FROM orders WHERE id=%s AND shop_id=%s", (oid, shop["id"]))
             if o:
-                await tg.send_message(tg_id, order_text(o), order_buttons(o))
+                await tg.send_message(tg_id, order_text(o), order_buttons(o, shop))
             return
         if data.startswith("order:st:"):
             await ack()
@@ -2211,7 +2556,18 @@ async def handle_callback(cb):
             logj.append({"status": new_st, "at": now_utc().isoformat()})
             db.ex("UPDATE orders SET status=%s, log=%s::jsonb, updated_at=now() WHERE id=%s", (new_st, __import__("json").dumps(logj, ensure_ascii=False), oid))
             o = db.q1("SELECT * FROM orders WHERE id=%s", (oid,))
-            await tg.edit_message(tg_id, mid, order_text(o), order_buttons(o))
+            await tg.edit_message(tg_id, mid, order_text(o), order_buttons(o, shop))
+            if new_st == "delivered":
+                try:
+                    await send_rating_request_to_customer(o, shop)
+                except Exception:
+                    log.exception("rating request failed")
+            elif new_st == "processing" and o.get("customer_tg"):
+                try:
+                    await tg.send_message(int(o["customer_tg"]),
+                                          f"⏳ طلبك #{o['code']} من {tg.esc(shop['name'])} قيد التجهيز الآن.")
+                except Exception:
+                    pass
             return
         if data == "link":
             await ack()
