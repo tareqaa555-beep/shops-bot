@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -74,8 +75,8 @@ def dashboard(tg_id, shop):
     rows = [
         [tg.btn("🛍 المنتجات", callback_data="prod:list:0"), tg.btn(f"🧾 الطلبات ({new_orders})", callback_data="orders:list:0")],
         [tg.btn("➕ إضافة منتج", callback_data="prod:add"), tg.btn("🔗 رابط المتجر و QR", callback_data="link")],
-        [tg.btn("💳 الاشتراك", callback_data="sub"), tg.btn("✏️ الإعدادات", callback_data="settings")],
-        [tg.btn("📱 فتح المتجر", url=store_url(shop))],
+        [tg.btn("🎨 تخصيص المتجر", callback_data="cust:home"), tg.btn("✏️ الإعدادات", callback_data="settings")],
+        [tg.btn("💳 الاشتراك", callback_data="sub"), tg.btn("📱 فتح المتجر", url=store_url(shop))],
     ]
     return text, tg.kb(rows)
 
@@ -654,6 +655,7 @@ async def show_settings(tg_id, shop):
     toggle_txt = "⏸ إيقاف المتجر مؤقتاً" if shop["status"] != "paused" else "▶️ إعادة فتح المتجر"
     rows = [[tg.btn("✏️ تغيير الاسم", callback_data="set:name"), tg.btn("📞 تغيير الهاتف", callback_data="set:phone")],
             [tg.btn("📍 تغيير المدينة", callback_data="set:city")],
+            [tg.btn("🎨 تخصيص المتجر (شعار، ألوان، تفضيلات)", callback_data="cust:home")],
             [tg.btn(toggle_txt, callback_data="set:toggle")],
             [tg.btn("🏠 الرئيسية", callback_data="menu:home")]]
     await tg.send_message(tg_id, text, tg.kb(rows))
@@ -697,6 +699,215 @@ async def settings_text_step(tg_id, text, field):
     shop2 = db.get_shop(shop["id"])
     await tg.send_message(tg_id, "✅ تم التحديث.")
     await show_settings(tg_id, shop2)
+
+
+# ---------------- customization ----------------
+
+CUST_PROMPTS = {
+    "tagline": ("✍️ اكتب وصفاً قصيراً يظهر تحت اسم متجرك (أو أرسل «حذف»):", 120),
+    "announce": ("📢 اكتب نص شريط الإعلان الذي يظهر أعلى المتجر، مثل: توصيل مجاني داخل صنعاء (أو «حذف»):", 160),
+    "hours": ("🕒 اكتب ساعات العمل، مثل: يومياً 8 صباحاً - 10 مساءً (أو «حذف»):", 80),
+    "wa": ("💬 اكتب رقم واتساب المتجر مثل 9677xxxxxxxx (أو «حذف»):", 20),
+    "fee": ("🚚 اكتب رسوم التوصيل بالريال (0 = توصيل مجاني):", 12),
+    "min": ("💰 اكتب الحد الأدنى لقيمة الطلب بالريال (0 = بدون حد أدنى):", 12),
+    "paynote": ("📝 اكتب ملاحظة الدفع/الطلب التي تظهر أسفل نموذج الطلب (أو «حذف» للافتراضية):", 160),
+}
+
+CUST_FIELDS = {"tagline": "tagline", "announce": "announcement", "hours": "hours", "wa": "whatsapp",
+               "fee": "delivery_fee", "min": "min_order", "paynote": "pay_note",
+               "primary": "primary", "accent": "accent"}
+
+
+def save_meta(shop_id, **kv):
+    shop = db.get_shop(shop_id)
+    meta = dict((shop or {}).get("meta") or {})
+    for k, v in kv.items():
+        if v is None:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), shop_id))
+
+
+def cust_screen(shop):
+    p = logic.shop_prefs(shop)
+    th = p["theme"]
+    def yn(b):
+        return "✅" if b else "⛔"
+    if p["custom_primary"] or p["custom_accent"]:
+        color_txt = f"مخصص ({th['primary']} / {th['accent']})"
+    else:
+        color_txt = th["name"]
+    lines = [
+        f"🎨 <b>تخصيص المتجر</b> — {tg.esc(shop['name'])}",
+        "خصّص متجرك على ذوقك: الشعار، الألوان، وكل التفاصيل.",
+        "",
+        f"🖼 الشعار: {'مرفوع ✅' if p['logo'] else 'غير مرفوع'}",
+        f"🎨 اللون: {tg.esc(color_txt)}",
+        f"✍️ الوصف: {tg.esc(p['tagline']) if p['tagline'] else '—'}",
+        f"📢 شريط الإعلان: {tg.esc(p['announcement']) if p['announcement'] else '—'}",
+        f"🕒 ساعات العمل: {tg.esc(p['hours']) if p['hours'] else '—'}",
+        f"💬 واتساب: {tg.esc(p['whatsapp']) if p['whatsapp'] else '—'}",
+        (f"🚚 رسوم التوصيل: {fmt_price(p['delivery_fee'])} ريال" if p["delivery_fee"] > 0 else "🚚 رسوم التوصيل: مجاني"),
+        (f"💰 الحد الأدنى للطلب: {fmt_price(p['min_order'])} ريال" if p["min_order"] > 0 else "💰 الحد الأدنى للطلب: بدون"),
+        f"📝 ملاحظة الدفع: {tg.esc(p['pay_note']) if p['pay_note'] else 'الافتراضية'}",
+        "",
+        f"🔍 البحث: {yn(p['show_search'])}   🗂 الأقسام: {yn(p['show_categories'])}   📞 الاتصال: {yn(p['show_call'])}",
+    ]
+    logo_row = [tg.btn("🖼 تغيير الشعار", callback_data="cust:logo")]
+    if p["logo"]:
+        logo_row.append(tg.btn("🗑 حذف الشعار", callback_data="cust:logodel"))
+    rows = [
+        logo_row,
+        [tg.btn("🎨 ألوان المتجر", callback_data="cust:themes")],
+        [tg.btn("✍️ الوصف", callback_data="cust:tagline"), tg.btn("📢 شريط الإعلان", callback_data="cust:announce")],
+        [tg.btn("🕒 ساعات العمل", callback_data="cust:hours"), tg.btn("💬 رقم واتساب", callback_data="cust:wa")],
+        [tg.btn("🚚 رسوم التوصيل", callback_data="cust:fee"), tg.btn("💰 الحد الأدنى", callback_data="cust:min")],
+        [tg.btn("📝 ملاحظة الدفع", callback_data="cust:paynote")],
+        [tg.btn("🔍 البحث " + yn(p["show_search"]), callback_data="cust:tg:show_search"),
+         tg.btn("🗂 الأقسام " + yn(p["show_categories"]), callback_data="cust:tg:show_categories"),
+         tg.btn("📞 الاتصال " + yn(p["show_call"]), callback_data="cust:tg:show_call")],
+        [tg.btn("♻️ استعادة الافتراضي", callback_data="cust:reset"), tg.btn("🏠 الرئيسية", callback_data="menu:home")],
+    ]
+    return "\n".join(lines), tg.kb(rows)
+
+
+async def show_cust(tg_id, shop, mid=None):
+    text, markup = cust_screen(shop)
+    if mid:
+        await tg.edit_message(tg_id, mid, text, markup)
+    else:
+        await tg.send_message(tg_id, text, markup)
+
+
+def cust_themes_screen(shop):
+    meta = shop.get("meta") or {}
+    cur = meta.get("theme") if meta.get("theme") in cfg.THEMES else "royal"
+    custom = logic.valid_hex(meta.get("primary")) or logic.valid_hex(meta.get("accent"))
+    text = ("🎨 <b>ألوان المتجر</b>\n\nاختر الطقم اللي يعجبك، وراح يتغير لون المتجر كامل:"
+            " العناوين، الأزرار، السلة والشريط.\n\nأو اختر «ألوان مخصصة» وتكتب كود اللون بنفسك.")
+    rows = []
+    for k, v in cfg.THEMES.items():
+        mark = "✅ " if (k == cur and not custom) else ""
+        rows.append([tg.btn(f"{mark}{v['name']}", callback_data=f"cust:theme:{k}")])
+    rows.append([tg.btn("✏️ ألوان مخصصة", callback_data="cust:custom")])
+    rows.append([tg.btn("↩️ رجوع", callback_data="cust:home")])
+    return text, tg.kb(rows)
+
+
+async def cust_text_step(tg_id, msg, field):
+    st = db.get_state(tg_id)
+    data = (st["data"] if st else {}) or {}
+    shop = db.get_shop(data.get("shop_id")) or db.get_shop_by_owner(tg_id)
+    if not shop:
+        db.clear_state(tg_id)
+        return
+    text = (msg.get("text") or "").strip()
+    photo = msg.get("photo")
+    clear_words = ("حذف", "تخطي", "تخطى", "الافتراضي", "افتراضي", "-", "skip")
+
+    if field == "logo":
+        if photo:
+            file_id = photo[-1]["file_id"]
+            ok = await logic.save_shop_logo(shop["id"], file_id)
+            db.clear_state(tg_id)
+            if not ok:
+                await tg.send_message(tg_id, "ما قدرنا نحفظ الصورة. جرّب صورة ثانية أصغر.")
+                return
+            await tg.send_message(tg_id, "✅ تم رفع شعار المتجر. شوف متجرك 👇", tg.kb([[tg.btn("📱 فتح المتجر", url=store_url(shop))], [tg.btn("↩️ تخصيص المتجر", callback_data="cust:home")]]))
+        elif text in clear_words:
+            logic.delete_shop_logo(shop["id"])
+            db.clear_state(tg_id)
+            await tg.send_message(tg_id, "🗑 تم حذف الشعار.")
+            await show_cust(tg_id, db.get_shop(shop["id"]))
+        else:
+            await tg.send_message(tg_id, "📷 أرسل صورة الشعار (أو أرسل «حذف» لإزالته):")
+        return
+
+    if field in ("primary", "accent"):
+        label = "اللون الأساسي" if field == "primary" else "اللون الثانوي"
+        if text in clear_words:
+            save_meta(shop["id"], **{field: None})
+            db.clear_state(tg_id)
+            await tg.send_message(tg_id, f"✅ رجع {label} للون الطقم.")
+            await show_cust(tg_id, db.get_shop(shop["id"]))
+            return
+        v = text.strip()
+        if not v.startswith("#"):
+            v = "#" + v
+        if not logic.valid_hex(v):
+            await tg.send_message(tg_id, "اكتب كود اللون بصيغة #RRGGBB مثل #0f766e:")
+            return
+        lum = logic.hex_lum(v)
+        if field == "primary" and lum > 0.30:
+            await tg.send_message(tg_id, "اللون فاتح وما يبان جيداً على الأزرار. اختر لون أغمق مثل #0f766e أو #1e3a8a:")
+            return
+        if field == "accent" and lum > 0.78:
+            await tg.send_message(tg_id, "اللون فاتح جداً وما يبان على الخلفية البيضاء. اختر لون أوضح:")
+            return
+        save_meta(shop["id"], **{field: v.lower()})
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, f"✅ تم حفظ {label}. شوف متجرك 👇", tg.kb([[tg.btn("📱 فتح المتجر", url=store_url(shop))], [tg.btn("↩️ تخصيص المتجر", callback_data="cust:home")]]))
+        return
+
+    key = CUST_FIELDS.get(field)
+    if not key:
+        db.clear_state(tg_id)
+        return
+    prompt, maxlen = CUST_PROMPTS.get(field, ("", 120))
+    if field in ("fee", "min"):
+        try:
+            val = float(text.replace(",", "").replace("ريال", "").strip() or "0")
+        except Exception:
+            await tg.send_message(tg_id, "اكتب رقماً صحيحاً (مثال: 1000 أو 0):")
+            return
+        if val < 0 or val > 10000000:
+            await tg.send_message(tg_id, "الرقم كبير جداً. اكتب مبلغاً معقولاً:")
+            return
+        val = int(val) if val == int(val) else round(val, 2)
+        save_meta(shop["id"], **{key: val})
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "✅ تم الحفظ.")
+        await show_cust(tg_id, db.get_shop(shop["id"]))
+        return
+    if field == "wa":
+        if text in clear_words:
+            save_meta(shop["id"], whatsapp=None)
+            db.clear_state(tg_id)
+            await tg.send_message(tg_id, "✅ تم حذف رقم الواتساب.")
+            await show_cust(tg_id, db.get_shop(shop["id"]))
+            return
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits.startswith("00"):
+            digits = digits[2:]
+        if digits.startswith("0"):
+            digits = digits[1:]
+        if digits.startswith("7") and len(digits) == 9:
+            digits = "967" + digits
+        if digits.startswith("9677") and len(digits) == 12:
+            pass
+        elif len(digits) < 10 or len(digits) > 15:
+            await tg.send_message(tg_id, "الرقم غير صحيح. اكتبه مثل 967773201030 أو 0773201030:")
+            return
+        save_meta(shop["id"], whatsapp=digits)
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "✅ تم حفظ رقم الواتساب.")
+        await show_cust(tg_id, db.get_shop(shop["id"]))
+        return
+    if text in clear_words:
+        save_meta(shop["id"], **{key: None})
+        db.clear_state(tg_id)
+        await tg.send_message(tg_id, "✅ تم الحذف.")
+        await show_cust(tg_id, db.get_shop(shop["id"]))
+        return
+    val = text[:maxlen].strip()
+    if not val:
+        await tg.send_message(tg_id, prompt)
+        return
+    save_meta(shop["id"], **{key: val})
+    db.clear_state(tg_id)
+    await tg.send_message(tg_id, "✅ تم الحفظ. شوف متجرك 👇", tg.kb([[tg.btn("📱 فتح المتجر", url=store_url(shop))], [tg.btn("↩️ تخصيص المتجر", callback_data="cust:home")]]))
+    return
 
 
 # ---------------- admin ----------------
@@ -803,6 +1014,12 @@ async def handle_message(msg):
         return
     if state == "prod_ephoto":
         await prod_edit_photo_step(tg_id, msg)
+        return
+    if state.startswith("cust_"):
+        if shop:
+            await cust_text_step(tg_id, msg, state[5:])
+        else:
+            db.clear_state(tg_id)
         return
     if state == "pay_ref" and text:
         if shop:
@@ -967,6 +1184,75 @@ async def handle_callback(cb):
         if data == "set:toggle":
             await ack()
             await settings_toggle(tg_id, shop)
+            return
+        if data == "cust:home":
+            await ack()
+            await show_cust(tg_id, shop, mid)
+            return
+        if data == "cust:themes":
+            await ack()
+            text, markup = cust_themes_screen(shop)
+            await tg.edit_message(tg_id, mid, text, markup)
+            return
+        if data.startswith("cust:theme:"):
+            key = data.split(":")[2]
+            if key not in cfg.THEMES:
+                await ack("غير متوفر")
+                return
+            save_meta(shop["id"], theme=key, primary=None, accent=None)
+            await ack("تم تغيير اللون")
+            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            return
+        if data == "cust:custom":
+            await ack()
+            text = ("✏️ <b>ألوان مخصصة</b>\n\n"
+                    "الأساسي: لون العناوين والأزرار.\n"
+                    "الثانوي: لون التمييز (السلة، الشارات، زر الطلب).\n\n"
+                    "اختر أي لون تبي تغييره واكتب كوده مثل #0f766e")
+            rows = [[tg.btn("🎨 اللون الأساسي", callback_data="cust:cprimary"), tg.btn("✨ اللون الثانوي", callback_data="cust:caccent")],
+                    [tg.btn("↩️ رجوع", callback_data="cust:themes")]]
+            await tg.edit_message(tg_id, mid, text, tg.kb(rows))
+            return
+        if data in ("cust:cprimary", "cust:caccent"):
+            await ack()
+            field = "primary" if data == "cust:cprimary" else "accent"
+            db.set_state(tg_id, "cust_" + field, {"shop_id": shop["id"]})
+            label = "الأساسي" if field == "primary" else "الثانوي"
+            cur = logic.shop_prefs(shop)["theme"][field]
+            await tg.send_message(tg_id, f"🎨 اكتب كود اللون {label} بصيغة #RRGGBB (مثال: #0f766e)، أو أرسل «افتراضي» للرجوع.\nاللون الحالي: {cur}")
+            return
+        if data == "cust:logo":
+            await ack()
+            db.set_state(tg_id, "cust_logo", {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, "🖼 أرسل صورة شعار متجرك (يفضل مربعة وخلفيتها واضحة). تظهر بجانب اسم متجرك في الصفحة.\nأو أرسل «حذف» لإزالة الشعار الحالي:")
+            return
+        if data == "cust:logodel":
+            await ack()
+            logic.delete_shop_logo(shop["id"])
+            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            return
+        if data in ("cust:tagline", "cust:announce", "cust:hours", "cust:wa", "cust:fee", "cust:min", "cust:paynote"):
+            await ack()
+            field = data.split(":")[1]
+            db.set_state(tg_id, "cust_" + field, {"shop_id": shop["id"]})
+            await tg.send_message(tg_id, CUST_PROMPTS[field][0])
+            return
+        if data.startswith("cust:tg:"):
+            key = data.split(":")[2]
+            if key in ("show_search", "show_categories", "show_call"):
+                meta = dict(shop.get("meta") or {})
+                cur = meta.get(key, True) is not False
+                save_meta(shop["id"], **{key: not cur})
+                await ack("تم")
+                await show_cust(tg_id, db.get_shop(shop["id"]), mid)
+            else:
+                await ack()
+            return
+        if data == "cust:reset":
+            await ack()
+            save_meta(shop["id"], **{k: None for k in cfg.CUSTOM_KEYS})
+            logic.delete_shop_logo(shop["id"])
+            await show_cust(tg_id, db.get_shop(shop["id"]), mid)
             return
         await ack()
     except Exception:
