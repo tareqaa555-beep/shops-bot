@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 import config as cfg
@@ -29,6 +30,77 @@ async def save_product_photo(pid, file_id):
         return False
 
 
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def valid_hex(v):
+    return bool(isinstance(v, str) and HEX_RE.match(v.strip()))
+
+
+def hex_lum(v):
+    """Relative luminance 0..1 for contrast checks."""
+    h = v.strip().lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    def f(c):
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+
+
+async def save_shop_logo(shop_id, file_id):
+    data, mime = await tg.download_file(file_id)
+    if not data or len(data) > 5 * 1024 * 1024:
+        return False
+    try:
+        db.ex("""INSERT INTO shop_logos(shop_id,mime,data,updated_at) VALUES(%s,%s,%s,now())
+                 ON CONFLICT (shop_id) DO UPDATE SET mime=EXCLUDED.mime, data=EXCLUDED.data, updated_at=now()""",
+              (shop_id, mime or "image/jpeg", data))
+        shop = db.get_shop(shop_id)
+        meta = dict((shop or {}).get("meta") or {})
+        meta["logo_ts"] = int(now_utc().timestamp())
+        db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), shop_id))
+        return True
+    except Exception:
+        log.exception("save_shop_logo failed")
+        return False
+
+
+def delete_shop_logo(shop_id):
+    db.ex("DELETE FROM shop_logos WHERE shop_id=%s", (shop_id,))
+    shop = db.get_shop(shop_id)
+    meta = dict((shop or {}).get("meta") or {})
+    meta.pop("logo_ts", None)
+    db.ex("UPDATE shops SET meta=%s::jsonb WHERE id=%s", (json.dumps(meta, ensure_ascii=False), shop_id))
+
+
+def shop_prefs(shop):
+    """Customization preferences for a shop, with defaults filled in."""
+    meta = shop.get("meta") or {}
+    theme_key = meta.get("theme") if meta.get("theme") in cfg.THEMES else "royal"
+    th = dict(cfg.THEMES[theme_key])
+    th["key"] = theme_key
+    if valid_hex(meta.get("primary")):
+        th["primary"] = meta["primary"].strip().lower()
+    if valid_hex(meta.get("accent")):
+        th["accent"] = meta["accent"].strip().lower()
+    has_logo = bool(db.q1("SELECT 1 AS x FROM shop_logos WHERE shop_id=%s", (shop["id"],)))
+    return {
+        "tagline": meta.get("tagline") or "",
+        "announcement": meta.get("announcement") or "",
+        "theme": th,
+        "custom_primary": valid_hex(meta.get("primary")),
+        "custom_accent": valid_hex(meta.get("accent")),
+        "show_search": meta.get("show_search", True) is not False,
+        "show_categories": meta.get("show_categories", True) is not False,
+        "show_call": meta.get("show_call", True) is not False,
+        "whatsapp": meta.get("whatsapp") or "",
+        "delivery_fee": float(meta.get("delivery_fee") or 0),
+        "min_order": float(meta.get("min_order") or 0),
+        "pay_note": meta.get("pay_note") or "",
+        "hours": meta.get("hours") or "",
+        "logo": (f"/logo/{shop['code']}?v={int(meta.get('logo_ts') or 0)}" if has_logo else ""),
+    }
+
+
 def shop_public(shop):
     """Shop data for the storefront API."""
     open_ = db.shop_open(shop)
@@ -52,7 +124,7 @@ def shop_public(shop):
                 "category": r["category"] or "",
                 "photo": photo,
             })
-    return {
+    data = {
         "code": shop["code"],
         "name": shop["name"],
         "category": cfg.CATEGORIES.get(shop["category"], shop["category"]),
@@ -61,6 +133,8 @@ def shop_public(shop):
         "open": open_,
         "products": products,
     }
+    data.update(shop_prefs(shop))
+    return data
 
 
 def create_order(shop, payload):
@@ -106,6 +180,14 @@ def create_order(shop, payload):
         lines.append({"id": pid, "name": p["name"], "price": price, "qty": qty, "line_total": line_total})
     if not lines:
         return None, "المنتجات المطلوبة غير متوفرة."
+    meta = shop.get("meta") or {}
+    min_order = float(meta.get("min_order") or 0)
+    if min_order and total < min_order:
+        return None, f"الحد الأدنى للطلب {('%.2f' % min_order).rstrip('0').rstrip('.')} ريال. أضف منتجات أكثر."
+    fee = float(meta.get("delivery_fee") or 0)
+    if fee > 0:
+        lines.append({"id": 0, "name": "رسوم التوصيل", "price": round(fee, 2), "qty": 1, "line_total": round(fee, 2)})
+        total += fee
     total = round(total, 2)
     code = db.new_order_code()
     logj = [{"status": "new", "at": now_utc().isoformat()}]
