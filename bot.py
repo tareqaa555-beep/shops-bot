@@ -1354,6 +1354,9 @@ async def tg_product_card(tg_id, shop, pid):
         rows.append([tg.btn(f"➕ أضف المزيد (في السلة {qty})", callback_data=f"s:add:{code}:{p['id']}")])
     else:
         rows.append([tg.btn("🛒 أضف إلى السلة", callback_data=f"s:add:{code}:{p['id']}")])
+    purl = store_url(shop) + "#p/" + str(p["id"])
+    ptitle = p["name"] + " — " + shop["name"]
+    rows.append([tg.btn("📤 مشاركة المنتج", url="https://t.me/share/url?url=" + quote(purl, safe="") + "&text=" + quote(ptitle, safe=""))])
     if cc:
         rows.append([tg.btn(f"🧺 عرض السلة ({cc})", callback_data=f"s:cart:{code}")])
     back = f"s:list:{code}:0"
