@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/store.css?v=6">
+<link rel="stylesheet" href="/static/store.css?v=7">
 </head>
 <body>
 <div id="announce" class="announce hidden"></div>
@@ -50,6 +50,26 @@
     <div class="section-head"><h2>الأقسام</h2><span id="catsCountTxt" class="muted"></span></div>
     <div id="catsGrid" class="cats-grid"></div>
     <div id="catsEmpty" class="empty hidden">لا توجد أقسام بعد.</div>
+  </section>
+
+  <section id="productView" class="pview hidden" aria-live="polite"></section>
+
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="عارض الصور">
+    <button class="lb-close" id="lbClose" type="button" aria-label="إغلاق">✕</button>
+    <div class="lb-stage"><img id="lbImg" alt=""></div>
+    <button class="lb-arrow lb-prev" id="lbPrev" type="button" aria-label="السابق">‹</button>
+    <button class="lb-arrow lb-next" id="lbNext" type="button" aria-label="التالي">›</button>
+    <div class="lb-count" id="lbCount"></div>
+  </div>
+
+  <section id="shareSheet" class="sheet hidden">
+    <div class="grab"></div>
+    <div class="sheet-head"><h3>مشاركة المنتج</h3><button class="x" data-close>✕</button></div>
+    <input id="shareUrl" class="share-url" readonly>
+    <div class="share-actions">
+      <button class="btn primary" id="shareCopy" type="button">📋 نسخ الرابط</button>
+      <a class="btn gold" id="shareWa" href="#" target="_blank" rel="noopener">💬 واتساب</a>
+    </div>
   </section>
 
   <div id="cartBar" class="cart-bar hidden">
@@ -153,7 +173,7 @@
     <span>المساعد</span>
   </button>
 </nav>
-<script src="/static/store.js?v=6"></script>
+<script src="/static/store.js?v=7"></script>
 <script>
 (function(){
   var code = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');

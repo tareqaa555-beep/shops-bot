@@ -1,7 +1,7 @@
 (function(){
   const code = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
   const $ = (id) => document.getElementById(id);
-  const state = { shop: null, products: [], cart: {}, filter: 'all', search: '', coupon: '', discount: 0, tab: 'home' };
+  const state = { shop: null, products: [], cart: {}, filter: 'all', search: '', coupon: '', discount: 0, tab: 'home', product: null, lb: [] };
   const LS_CART = 'shops_cart_' + code;
   const LS_LAST = 'shops_last_order_' + code;
 
@@ -58,6 +58,7 @@
       state.shop = j.shop;
       state.products = j.shop.products || [];
       renderShop();
+      syncRoute();
     } catch (e) {
       $('shopName').textContent = 'المتجر غير متوفر';
       $('shopMeta').textContent = e.message || '';
@@ -137,16 +138,18 @@
     $('empty').classList.toggle('hidden', list.length > 0);
     $('products').innerHTML = list.map(p => {
       const qty = state.cart[p.id] || 0;
-      const img = p.photo ? '<img class="card-img" loading="lazy" src="' + esc(p.photo) + '" alt="' + esc(p.name) + '">' : '<div class="card-img ph">🛍️</div>';
+      const img = '<button class="card-media" type="button" data-open="' + p.id + '" aria-label="' + esc(p.name) + '">' +
+        (p.photo ? '<img class="card-img" loading="lazy" src="' + esc(p.photo) + '" alt="' + esc(p.name) + '">' : '<div class="card-img ph">🛍️</div>') + '</button>';
       const ctrl = qty > 0
         ? '<div class="stepper"><button data-dec="' + p.id + '">−</button><b>' + qty + '</b><button data-inc="' + p.id + '">+</button></div>'
         : '<button class="add" data-inc="' + p.id + '">+</button>';
-      return '<article class="card">' + img + '<div class="card-body"><div class="card-name">' + esc(p.name) + '</div>' +
+      return '<article class="card">' + img + '<div class="card-body"><div class="card-name" data-open="' + p.id + '" role="button" tabindex="0">' + esc(p.name) + '</div>' +
         (p.description ? '<div class="card-desc">' + esc(p.description) + '</div>' : '') +
         '<div class="card-foot"><div class="price">' + fmt(p.price) + ' <small>ريال</small></div>' + ctrl + '</div></div></article>';
     }).join('');
     $('products').querySelectorAll('[data-inc]').forEach(b => b.onclick = () => changeQty(+b.dataset.inc, 1));
     $('products').querySelectorAll('[data-dec]').forEach(b => b.onclick = () => changeQty(+b.dataset.dec, -1));
+    $('products').querySelectorAll('[data-open]').forEach(b => b.onclick = (e) => { e.preventDefault(); openProduct(+b.dataset.open); });
   }
 
   function changeQty(id, d) {
@@ -155,6 +158,7 @@
     lsSet(LS_CART, state.cart);
     renderProducts();
     renderCartBar();
+    if (state.tab === 'product' && state.product) renderProductBar();
     if (state.coupon) applyCoupon(true);
   }
 
@@ -179,7 +183,7 @@
 
   function renderCartBar() {
     const { count, total } = cartTotals();
-    $('cartBar').classList.toggle('hidden', count === 0);
+    $('cartBar').classList.toggle('hidden', count === 0 || state.tab === 'product');
     $('cartCount').textContent = count;
     $('cartTotal').textContent = fmt(total);
     const badge = $('tabCartBadge');
@@ -240,7 +244,10 @@
     if (tab === 'orders') {
       const last = lsGet(LS_LAST, null);
       if (!last) { toast('ما عندك طلب محفوظ على هذا الجهاز'); return; }
+      clearProductRoute();
       state.tab = 'orders';
+      $('productView').classList.add('hidden');
+      $('tabbar').classList.remove('hidden');
       $('main').classList.add('hidden');
       $('catsView').classList.add('hidden');
       $('cartBar').classList.add('hidden');
@@ -252,7 +259,11 @@
       window.scrollTo(0, 0);
       return;
     }
+    clearProductRoute();
     state.tab = tab;
+    state.product = null;
+    $('productView').classList.add('hidden');
+    $('tabbar').classList.remove('hidden');
     $('successBox').classList.add('hidden');
     $('main').classList.toggle('hidden', tab !== 'home');
     $('catsView').classList.toggle('hidden', tab !== 'cats');
@@ -271,6 +282,7 @@
     $('overlay').classList.add('hidden');
     $('cartSheet').classList.add('hidden');
     $('checkoutSheet').classList.add('hidden');
+    if ($('shareSheet')) $('shareSheet').classList.add('hidden');
   }
 
   function fillCheckoutTotals() {
@@ -439,6 +451,185 @@
   };
   $('trackBtn').onclick = trackOrder;
   $('backShop').onclick = () => setTab('home');
+
+  /* ---------- صفحة المنتج ---------- */
+  function storeUrlBase() { return location.origin + '/s/' + encodeURIComponent(code); }
+  function productUrl(p) { return storeUrlBase() + '#p/' + p.id; }
+
+  function clearProductRoute() {
+    if (/^#p\//.test(location.hash || '')) {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    }
+  }
+
+  function openProduct(id) {
+    const p = state.products.find(x => x.id === +id);
+    if (!p) return;
+    const h = '#p/' + p.id;
+    if (location.hash === h) showProduct(p);
+    else location.hash = h;
+  }
+
+  function syncRoute() {
+    const m = /^#p\/(\d+)/.exec(location.hash || '');
+    const p = m ? state.products.find(x => x.id === +m[1]) : null;
+    if (p) { showProduct(p); return; }
+    if (state.tab === 'product') {
+      state.tab = 'home'; state.product = null;
+      $('productView').classList.add('hidden');
+      if (state.shop && state.shop.open) {
+        $('tabbar').classList.remove('hidden');
+        $('main').classList.remove('hidden');
+        renderChips(); renderProducts(); renderCartBar(); paintTabs();
+      }
+      window.scrollTo(0, 0);
+    }
+  }
+  window.addEventListener('hashchange', syncRoute);
+
+  function showProduct(p) {
+    state.tab = 'product';
+    state.product = p.id;
+    clearTimeout(toastTimer);
+    $('main').classList.add('hidden');
+    $('catsView').classList.add('hidden');
+    $('successBox').classList.add('hidden');
+    $('cartBar').classList.add('hidden');
+    $('tabbar').classList.add('hidden');
+    closeSheets();
+    renderProductView(p);
+    $('productView').classList.remove('hidden');
+    window.scrollTo(0, 0);
+  }
+
+  const ICO_BACK = '<svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>';
+  const ICO_SHARE = '<svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="19" r="2.6"/><path d="M8.3 10.8l7.4-4.4M8.3 13.2l7.4 4.4"/></svg>';
+
+  function pvPhoto(p) { return (p.photo || '').trim(); }
+
+  function renderProductView(p) {
+    const qty = state.cart[p.id] || 0;
+    const img = pvPhoto(p);
+    const cat = (p.category || '').trim();
+    $('productView').innerHTML =
+      '<div class="pv-top">' +
+        '<button class="pv-btn" id="pvBack" type="button" aria-label="رجوع">' + ICO_BACK + '</button>' +
+        '<div class="pv-title">تفاصيل المنتج</div>' +
+        '<button class="pv-btn" id="pvShare" type="button" aria-label="مشاركة">' + ICO_SHARE + '</button>' +
+      '</div>' +
+      '<div class="pv-media" id="pvMedia"' + (img ? ' role="button" tabindex="0" aria-label="تكبير الصورة"' : '') + '>' +
+        (img ? '<img src="' + esc(img) + '" alt="' + esc(p.name) + '">' + '<span class="pv-zoom"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/><path d="M11 8v6M8 11h6"/></svg></span>' : '<div class="pv-ph">🛍️</div>') +
+      '</div>' +
+      '<div class="pv-body">' +
+        (cat ? '<span class="pv-cat">' + esc(cat) + '</span>' : '') +
+        '<h2 class="pv-name">' + esc(p.name) + '</h2>' +
+        '<div class="pv-price">' + fmt(p.price) + ' <small>ريال</small></div>' +
+        (p.description ? '<div class="pv-desc">' + esc(p.description) + '</div>' : '') +
+        (state.shop && state.shop.name ? '<div class="pv-store">من متجر <b>' + esc(state.shop.name) + '</b></div>' : '') +
+      '</div>' +
+      '<div class="pv-bar" id="pvBar"></div>';
+    $('pvBack').onclick = () => {
+      if (history.length > 1 && document.referrer && document.referrer.indexOf(location.origin) === 0) history.back();
+      else { clearProductRoute(); state.tab = 'home'; state.product = null; $('productView').classList.add('hidden'); if (state.shop && state.shop.open) { $('tabbar').classList.remove('hidden'); $('main').classList.remove('hidden'); renderProducts(); renderCartBar(); paintTabs(); } window.scrollTo(0, 0); }
+    };
+    $('pvShare').onclick = () => shareProduct(p);
+    const media = $('pvMedia');
+    if (img) {
+      media.onclick = () => openLightbox([img], 0, p.name);
+      media.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLightbox([img], 0, p.name); } };
+    }
+    renderProductBar();
+  }
+
+  function renderProductBar() {
+    const p = state.products.find(x => x.id === state.product);
+    const bar = $('pvBar');
+    if (!p || !bar) return;
+    const qty = state.cart[p.id] || 0;
+    if (qty > 0) {
+      bar.innerHTML = '<div class="stepper pv-step"><button type="button" data-pdec>−</button><b>' + qty + '</b><button type="button" data-pinc>+</button></div>' +
+        '<button class="btn gold pv-cart" type="button" id="pvCart">عرض السلة</button>';
+      bar.querySelector('[data-pinc]').onclick = () => changeQty(p.id, 1);
+      bar.querySelector('[data-pdec]').onclick = () => changeQty(p.id, -1);
+      $('pvCart').onclick = () => { renderCartSheet(); openSheet('cartSheet'); };
+    } else {
+      bar.innerHTML = '<button class="btn primary pv-add" type="button" id="pvAdd">أضف إلى السلة</button>';
+      $('pvAdd').onclick = () => { changeQty(p.id, 1); toast('أُضيف إلى السلة'); };
+    }
+  }
+
+  async function shareProduct(p) {
+    const url = productUrl(p);
+    const title = p.name + (state.shop && state.shop.name ? ' — ' + state.shop.name : '');
+    if (navigator.share) {
+      try { await navigator.share({ title: title, text: title, url: url }); return; }
+      catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    try { await navigator.clipboard.writeText(url); toast('تم نسخ رابط المنتج'); return; } catch (e) {}
+    openShareSheet(url, title);
+  }
+
+  function openShareSheet(url, title) {
+    if (!$('shareSheet')) return;
+    $('shareUrl').value = url;
+    $('shareWa').href = 'https://wa.me/?text=' + encodeURIComponent(title + '\n' + url);
+    $('overlay').classList.remove('hidden');
+    $('shareSheet').classList.remove('hidden');
+  }
+  if ($('shareCopy')) $('shareCopy').onclick = async () => {
+    const inp = $('shareUrl');
+    try { await navigator.clipboard.writeText(inp.value); toast('تم نسخ الرابط'); }
+    catch (e) { inp.select(); try { document.execCommand('copy'); toast('تم نسخ الرابط'); } catch (x) { toast('انسخ الرابط يدوياً'); } }
+  };
+
+  /* ---------- عارض الصور ---------- */
+  function openLightbox(imgs, idx, alt) {
+    state.lb = imgs || [];
+    if (!state.lb.length) return;
+    state.lbIdx = Math.max(0, Math.min(idx || 0, state.lb.length - 1));
+    $('lightbox').classList.remove('hidden');
+    document.body.classList.add('lb-open');
+    paintLightbox(alt);
+  }
+  function paintLightbox(alt) {
+    $('lbImg').src = state.lb[state.lbIdx];
+    $('lbImg').alt = alt || '';
+    const many = state.lb.length > 1;
+    $('lbPrev').classList.toggle('hidden', !many);
+    $('lbNext').classList.toggle('hidden', !many);
+    $('lbCount').textContent = many ? (state.lbIdx + 1) + ' / ' + state.lb.length : '';
+  }
+  function closeLightbox() {
+    $('lightbox').classList.add('hidden');
+    document.body.classList.remove('lb-open');
+    state.lb = [];
+  }
+  function lbStep(d) {
+    if (state.lb.length < 2) return;
+    state.lbIdx = (state.lbIdx + d + state.lb.length) % state.lb.length;
+    paintLightbox($('lbImg').alt);
+  }
+  if ($('lbClose')) $('lbClose').onclick = closeLightbox;
+  if ($('lbPrev')) $('lbPrev').onclick = (e) => { e.stopPropagation(); lbStep(-1); };
+  if ($('lbNext')) $('lbNext').onclick = (e) => { e.stopPropagation(); lbStep(1); };
+  if ($('lightbox')) {
+    $('lightbox').onclick = (e) => { if (e.target === $('lightbox') || e.target.classList.contains('lb-stage')) closeLightbox(); };
+    let tx = null, ty = null;
+    $('lightbox').addEventListener('touchstart', (e) => { const t = e.touches[0]; tx = t.clientX; ty = t.clientY; }, { passive: true });
+    $('lightbox').addEventListener('touchend', (e) => {
+      if (tx === null) return;
+      const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
+      tx = null;
+      if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) lbStep(dx > 0 ? 1 : -1);
+      else if (dy > 90 && Math.abs(dy) > Math.abs(dx)) closeLightbox();
+    }, { passive: true });
+    document.addEventListener('keydown', (e) => {
+      if ($('lightbox').classList.contains('hidden')) return;
+      if (e.key === 'Escape') closeLightbox();
+      else if (e.key === 'ArrowLeft') lbStep(1);
+      else if (e.key === 'ArrowRight') lbStep(-1);
+    });
+  }
 
   load();
 })();
