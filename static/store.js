@@ -246,6 +246,7 @@
       if (!last) { toast('ما عندك طلب محفوظ على هذا الجهاز'); return; }
       clearProductRoute();
       state.tab = 'orders';
+      document.body.classList.remove('pv-open');
       $('productView').classList.add('hidden');
       $('tabbar').classList.remove('hidden');
       $('main').classList.add('hidden');
@@ -262,6 +263,7 @@
     clearProductRoute();
     state.tab = tab;
     state.product = null;
+    document.body.classList.remove('pv-open');
     $('productView').classList.add('hidden');
     $('tabbar').classList.remove('hidden');
     $('successBox').classList.add('hidden');
@@ -476,6 +478,7 @@
     if (p) { showProduct(p); return; }
     if (state.tab === 'product') {
       state.tab = 'home'; state.product = null;
+      document.body.classList.remove('pv-open');
       $('productView').classList.add('hidden');
       if (state.shop && state.shop.open) {
         $('tabbar').classList.remove('hidden');
@@ -490,6 +493,7 @@
   function showProduct(p) {
     state.tab = 'product';
     state.product = p.id;
+    document.body.classList.add('pv-open');
     clearTimeout(toastTimer);
     $('main').classList.add('hidden');
     $('catsView').classList.add('hidden');
@@ -530,7 +534,7 @@
       '<div class="pv-bar" id="pvBar"></div>';
     $('pvBack').onclick = () => {
       if (history.length > 1 && document.referrer && document.referrer.indexOf(location.origin) === 0) history.back();
-      else { clearProductRoute(); state.tab = 'home'; state.product = null; $('productView').classList.add('hidden'); if (state.shop && state.shop.open) { $('tabbar').classList.remove('hidden'); $('main').classList.remove('hidden'); renderProducts(); renderCartBar(); paintTabs(); } window.scrollTo(0, 0); }
+      else { clearProductRoute(); state.tab = 'home'; state.product = null; document.body.classList.remove('pv-open'); $('productView').classList.add('hidden'); if (state.shop && state.shop.open) { $('tabbar').classList.remove('hidden'); $('main').classList.remove('hidden'); renderProducts(); renderCartBar(); paintTabs(); } window.scrollTo(0, 0); }
     };
     $('pvShare').onclick = () => shareProduct(p);
     const media = $('pvMedia');

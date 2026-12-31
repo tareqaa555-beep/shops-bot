@@ -169,3 +169,6 @@ body.lb-open{overflow:hidden}
 .share-url{width:100%;border:0;border-radius:14px;padding:12px 14px;font-family:inherit;font-size:12.5px;background:#f1f3f6;color:var(--ink2);direction:ltr;text-align:left;margin-bottom:10px}
 .share-actions{display:flex;gap:10px}
 .share-actions .btn{flex:1;text-align:center;text-decoration:none;display:flex;align-items:center;justify-content:center}
+
+body.pv-open .hero,body.pv-open .announce{display:none}
+body.pv-open{padding-bottom:90px}
